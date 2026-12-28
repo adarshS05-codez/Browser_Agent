@@ -1,0 +1,41 @@
+/**
+ * Content script bridge: receives commands from background.js and delegates
+ * to window.PukkuBrowserActions.
+ */
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  const actions = window.PukkuBrowserActions;
+  if (!actions) {
+    sendResponse({ success: false, error: "PukkuBrowserActions not loaded." });
+    return false;
+  }
+
+  const { action, params = {} } = message;
+  try {
+    switch (action) {
+      case "inspect_dom":
+        sendResponse(actions.inspectDom());
+        break;
+      case "get_element_rect":
+        sendResponse(actions.getElementRect(params));
+        break;
+      case "click":
+        sendResponse(actions.clickElement(params));
+        break;
+      case "type":
+        sendResponse(actions.typeIntoElement(params));
+        break;
+      case "press_key":
+        sendResponse(actions.pressKey(params));
+        break;
+      case "scroll":
+        sendResponse(actions.scrollPage(params));
+        break;
+      default:
+        sendResponse({ success: false, error: `Unknown content action: ${action}` });
+    }
+  } catch (err) {
+    sendResponse({ success: false, error: err?.message || String(err) });
+  }
+  return false;
+});

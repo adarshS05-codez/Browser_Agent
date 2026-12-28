@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pukku AI Browser Agent</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>Pukku Agent</h1>
+      <span id="statusBadge" class="badge disconnected">Disconnected</span>
+    </div>
+
+    <p class="message">
+      Sign in at <strong>localhost:5173</strong> to connect automatically.
+    </p>
+
+    <div class="actions">
+      <button id="connectBtn" class="btn primary">Reconnect</button>
+      <button id="disconnectBtn" class="btn secondary">Disconnect</button>
+    </div>
+
+    <button id="refreshTabsBtn" class="btn ghost">Sync Open Tabs</button>
+    <p id="message" class="message"></p>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
