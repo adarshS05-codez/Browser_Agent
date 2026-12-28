@@ -154,11 +154,26 @@ window.PukkuBrowserActions = {
   },
 
   getElementRect({ selector, text }) {
-    const hint = text || this._extractHintFromSelector(selector);
-    const el = this.findElement(selector, hint);
+    let hint = text || this._extractHintFromSelector(selector);
+    let el = this.findElement(selector, hint);
     if (!el) {
       return { success: false, error: `Element not found (${selector || text}).` };
     }
+    const isMonaco =
+      el.classList.contains("monaco-editor") ||
+      el.classList.contains("inputarea") ||
+      Boolean(el.closest(".monaco-editor"));
+
+    // For Monaco, click inside .view-lines so the editor receives reliable focus
+    if (isMonaco) {
+      const viewLines =
+        el.querySelector(".view-lines") ||
+        el.closest(".monaco-editor")?.querySelector(".view-lines");
+      if (viewLines && this.isVisible(viewLines)) {
+        el = viewLines;
+      }
+    }
+
     el.scrollIntoView({ behavior: "instant", block: "center" });
     this.moveVisualCursor(el);
     const rect = el.getBoundingClientRect();
@@ -167,13 +182,48 @@ window.PukkuBrowserActions = {
       x: Math.round(rect.left + rect.width / 2),
       y: Math.round(rect.top + rect.height / 2),
       tag: el.tagName.toLowerCase(),
-      isMonaco:
-        el.classList.contains("monaco-editor") ||
-        el.classList.contains("inputarea") ||
-        Boolean(el.closest(".monaco-editor")),
+      isMonaco,
+      disabled: Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true",
       role: (el.getAttribute("role") || "").toLowerCase(),
       ariaLabel: (el.getAttribute("aria-label") || "").toLowerCase(),
     };
+  },
+
+  verifyEditorText({ selector, expected = "" }) {
+    const snippet = expected
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length >= 3);
+    if (!snippet) {
+      return { success: true, verified: true };
+    }
+
+    const el = this.findElement(selector, this._extractHintFromSelector(selector));
+    if (!el) {
+      return { success: false, verified: false, error: "Target element missing during verification." };
+    }
+
+    let actual = "";
+    if (el.classList.contains("monaco-editor") || el.closest(".monaco-editor")) {
+      const root = el.classList.contains("monaco-editor") ? el : el.closest(".monaco-editor");
+      const viewLines = root?.querySelector(".view-lines");
+      actual = (viewLines?.innerText || root?.innerText || "").replace(/\u00a0/g, " ");
+    } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+      actual = el.value || "";
+    } else {
+      actual = el.innerText || el.textContent || "";
+    }
+
+    const normActual = actual.replace(/\s+/g, " ").trim();
+    const normSnippet = snippet.replace(/\s+/g, " ").trim();
+    if (!normActual.includes(normSnippet)) {
+      return {
+        success: false,
+        verified: false,
+        error: `Verification failed: expected text '${normSnippet.slice(0, 40)}' not found.`,
+      };
+    }
+    return { success: true, verified: true };
   },
 
   clickElement({ selector, text }) {
@@ -324,8 +374,13 @@ window.PukkuBrowserActions = {
   },
 
   scrollPage({ direction = "down", amount = 500 }) {
+    const beforeY = window.scrollY;
     const delta = direction === "up" ? -Math.abs(amount) : Math.abs(amount);
-    window.scrollBy({ top: delta, behavior: "smooth" });
-    return { success: true };
+    window.scrollBy({ top: delta, behavior: "instant" });
+    return {
+      success: true,
+      scrollY: window.scrollY,
+      moved: window.scrollY !== beforeY,
+    };
   },
 };

@@ -20,6 +20,8 @@ logger = get_logger(__name__)
 async def lifespan(_app: FastAPI):
     """Initialize Neon PostgreSQL schema on startup if DATABASE_URL is configured."""
     settings = get_settings()
+    if not settings.GROQ_API_KEY or not settings.GROQ_API_KEY.strip():
+        logger.warning("GROQ_API_KEY is missing. Set it in Backend/.env before running tasks.")
     if settings.DATABASE_URL and "USER:PASSWORD@" not in settings.DATABASE_URL:
         try:
             await init_db()

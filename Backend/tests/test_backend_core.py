@@ -1,8 +1,15 @@
 """Unit tests for core backend utilities, Neon URL parsing, evaluator, and FastAPI app."""
 
+import asyncio
+
+import pytest
 from fastapi.testclient import TestClient
 
+from app.agents.nodes import response_node
+from app.agents.specialists.browser_agent import PlanningError, _validate_steps, plan_browser_steps
 from app.browser.browser_tools import is_sensitive_step
+from app.browser.tab_manager import TabManager
+from app.core.config import get_settings
 from app.database.database import _prepare_neon_async_url
 from app.evaluator.evaluator import evaluate_step_result
 from app.evaluator.recovery import decide_recovery
@@ -44,3 +51,32 @@ def test_evaluator_and_recovery_bounds():
 
     stop_decision = decide_recovery({"action": "click"}, eval_fail, retry_count=5)
     assert stop_decision["action"] == "ask_user"
+
+
+def test_planner_rejects_missing_api_key_and_invalid_steps(monkeypatch):
+    """Missing GROQ_API_KEY and invalid actions raise PlanningError instead of dummy plans."""
+    settings = get_settings()
+    monkeypatch.setattr(settings, "GROQ_API_KEY", "")
+    with pytest.raises(PlanningError):
+        asyncio.run(plan_browser_steps("open google", [], {}))
+
+    with pytest.raises(PlanningError):
+        _validate_steps([], max_steps=10)
+
+    with pytest.raises(PlanningError):
+        _validate_steps([{"action": "hack_browser", "params": {}}], max_steps=10)
+
+
+def test_response_node_never_fakes_success_on_empty_actions():
+    """Browser route with zero successful actions must return status='failed'."""
+    out = asyncio.run(response_node({"task_id": 99, "action_logs": [], "status": "executing"}))
+    assert out["status"] == "failed"
+
+
+def test_tab_manager_clears_stale_active_tab():
+    """Closing the active tab clears the stale active_tab_id."""
+    tm = TabManager()
+    tm.update_tabs(1, [{"id": 10, "title": "A", "url": "https://a.com", "active": True}])
+    assert tm.get_active_tab_id(1) == 10
+    tm.update_tabs(1, [{"id": 20, "title": "B", "url": "https://b.com", "active": True}])
+    assert tm.get_active_tab_id(1) == 20

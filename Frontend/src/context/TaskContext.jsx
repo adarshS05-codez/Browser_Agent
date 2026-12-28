@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from "react";
+import React, { createContext, useContext, useRef, useState } from "react";
 
 const TaskContext = createContext(null);
 
@@ -15,6 +15,9 @@ export function TaskProvider({ children }) {
     },
   ]);
 
+  // Ref tracks the active task_id synchronously to avoid WebSocket race conditions
+  const activeTaskIdRef = useRef(null);
+
   const addMessage = (sender, text) => {
     setMessages((prev) => [
       ...prev,
@@ -22,11 +25,28 @@ export function TaskProvider({ children }) {
     ]);
   };
 
-  const resetCurrentRun = (task) => {
-    setCurrentTask(task);
+  /**
+   * Clear previous run state BEFORE sending the HTTP POST so early WebSocket
+   * events are never wiped out by a late reset.
+   */
+  const beginPendingRun = () => {
+    activeTaskIdRef.current = null;
+    setCurrentTask({ id: null, status: "queued" });
     setPlanSteps([]);
     setStepLogs([]);
     setPendingApproval(null);
+  };
+
+  /**
+   * Attach the persisted task metadata returned by POST /api/tasks without
+   * clearing planSteps or stepLogs that may already have arrived via WebSocket.
+   */
+  const attachTask = (task) => {
+    activeTaskIdRef.current = task?.id ?? null;
+    setCurrentTask((prev) => ({
+      ...task,
+      status: prev?.id === task?.id && prev?.status ? prev.status : task?.status,
+    }));
   };
 
   return (
@@ -34,6 +54,7 @@ export function TaskProvider({ children }) {
       value={{
         currentTask,
         setCurrentTask,
+        activeTaskIdRef,
         planSteps,
         setPlanSteps,
         stepLogs,
@@ -42,7 +63,8 @@ export function TaskProvider({ children }) {
         setPendingApproval,
         messages,
         addMessage,
-        resetCurrentRun,
+        beginPendingRun,
+        attachTask,
       }}
     >
       {children}

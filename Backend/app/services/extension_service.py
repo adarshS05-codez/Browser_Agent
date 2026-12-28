@@ -50,7 +50,11 @@ class ExtensionService:
         """Dispatch a browser command over WebSocket and return the extension response."""
         settings = get_settings()
         request_id = str(uuid.uuid4())
-        target_tab_id = tab_id or tab_manager.get_active_tab_id(user_id)
+        # Don't bind a stale tab_id for global tab discovery or new tab creation
+        if action in {"list_tabs", "open_tab"}:
+            target_tab_id = None
+        else:
+            target_tab_id = tab_id or tab_manager.get_active_tab_id(user_id)
 
         command = {
             "action": action,
@@ -58,8 +62,9 @@ class ExtensionService:
             "params": params or {},
         }
         logger.info(
-            "Dispatching extension command user_id=%s action=%s tab_id=%s",
+            "Dispatching extension command user_id=%s request_id=%s action=%s tab_id=%s",
             user_id,
+            request_id,
             action,
             target_tab_id,
         )

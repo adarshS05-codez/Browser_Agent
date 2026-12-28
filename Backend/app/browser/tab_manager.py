@@ -27,11 +27,18 @@ class TabManager:
         ]
         self._user_tabs[user_id] = tabs
 
+        # Clear stale active tab ID if that tab was closed
+        valid_ids = {t.id for t in tabs}
+        current_active = self._active_tab.get(user_id)
+        if current_active is not None and current_active not in valid_ids:
+            self._active_tab.pop(user_id, None)
+
         # Track whichever tab Chrome currently marks active if none was pinned
-        for tab in tabs:
-            if tab.active:
-                self._active_tab[user_id] = tab.id
-                break
+        if user_id not in self._active_tab:
+            for tab in tabs:
+                if tab.active:
+                    self._active_tab[user_id] = tab.id
+                    break
         return tabs
 
     def get_tabs(self, user_id: int) -> List[TabInfo]:

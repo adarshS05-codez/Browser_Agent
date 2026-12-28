@@ -8,7 +8,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 
 from app.agents.prompts import RESPONSE_PROMPT, SUPERVISOR_PROMPT
-from app.agents.specialists.browser_agent import plan_browser_steps
+from app.agents.specialists.browser_agent import PlanningError, plan_browser_steps
 from app.agents.specialists.research_agent import analyze_page_content
 from app.agents.state import AgentState
 from app.core.config import get_settings
@@ -94,6 +94,13 @@ async def supervisor_node(state: AgentState) -> Dict[str, Any]:
     if route not in {"browser", "research", "direct_reply"}:
         route = "browser"
 
+    logger.info(
+        "task_id=%s Supervisor routed command to route=%s (tabs=%d)",
+        task_id,
+        route,
+        len(tabs),
+    )
+
     return {
         "tabs": tabs,
         "route": route,
@@ -111,6 +118,7 @@ async def browser_agent_node(state: AgentState) -> Dict[str, Any]:
     task_id = state["task_id"]
 
     if not ws_manager.is_extension_connected(user_id):
+        logger.warning("task_id=%s Chrome Extension not connected for user_id=%s", task_id, user_id)
         return {
             "plan_steps": [],
             "status": "failed",
@@ -122,12 +130,21 @@ async def browser_agent_node(state: AgentState) -> Dict[str, Any]:
 
     dom_snapshot = state.get("dom_snapshot") or {}
     replan_count = state.get("replan_count", 0)
-    steps = await plan_browser_steps(
-        command_text=state["command_text"],
-        tabs=state.get("tabs", []),
-        dom_snapshot=dom_snapshot,
-        action_logs=state.get("action_logs", []),
-    )
+    try:
+        steps = await plan_browser_steps(
+            command_text=state["command_text"],
+            tabs=state.get("tabs", []),
+            dom_snapshot=dom_snapshot,
+            action_logs=state.get("action_logs", []),
+            task_id=task_id,
+        )
+    except PlanningError as exc:
+        logger.error("task_id=%s Planning failed: %s", task_id, exc)
+        return {
+            "plan_steps": [],
+            "status": "failed",
+            "final_response": str(exc),
+        }
 
     # On the initial pass (replan_count == 0), enforce Observe-before-Act:
     # if the plan switches/opens a tab, stop right after inspect_dom so we
@@ -152,6 +169,14 @@ async def browser_agent_node(state: AgentState) -> Dict[str, Any]:
         # On re-plan passes, drop redundant leading switch_tab/inspect_dom
         while steps and steps[0].get("action") in {"switch_tab", "inspect_dom"}:
             steps.pop(0)
+
+    if not steps:
+        logger.error("task_id=%s Browser agent ended up with an empty action plan", task_id)
+        return {
+            "plan_steps": [],
+            "status": "failed",
+            "final_response": "Could not determine any executable browser steps for this request.",
+        }
 
     await ws_manager.send_to_ui(
         user_id,
@@ -286,24 +311,37 @@ async def recovery_node(state: AgentState) -> Dict[str, Any]:
 
 async def response_node(state: AgentState) -> Dict[str, Any]:
     """Response node: produces a concise text + TTS-friendly final answer."""
+    task_id = state.get("task_id")
+    current_status = state.get("status", "completed")
+
+    if current_status in {"failed", "needs_user_help", "aborted"}:
+        final_msg = state.get("final_response") or "Task failed during execution."
+        logger.warning("task_id=%s Ending with status=%s: %s", task_id, current_status, final_msg)
+        return {
+            "final_response": final_msg,
+            "status": "failed" if current_status == "failed" else current_status,
+        }
+
     if state.get("final_response"):
         return {
             "final_response": state["final_response"],
-            "status": state.get("status", "completed"),
+            "status": "completed",
         }
 
     logs = state.get("action_logs", [])
     completed = [log.get("description") or log.get("action") for log in logs if log.get("success")]
-    if completed:
-        summary = "Done: " + ", ".join(completed[:4]) + "."
-        if len(completed) > 4:
-            summary = f"Done ({len(completed)} steps completed, ending with {completed[-1]})."
+    if not completed:
+        logger.error("task_id=%s Browser route finished with zero successful actions", task_id)
         return {
-            "final_response": summary,
-            "status": "completed",
+            "final_response": "No browser actions were executed successfully.",
+            "status": "failed",
         }
 
+    summary = "Done: " + ", ".join(completed[:4]) + "."
+    if len(completed) > 4:
+        summary = f"Done ({len(completed)} steps completed, ending with {completed[-1]})."
+    logger.info("task_id=%s Completed successfully (%d actions)", task_id, len(completed))
     return {
-        "final_response": "I completed the requested browser steps.",
+        "final_response": summary,
         "status": "completed",
     }

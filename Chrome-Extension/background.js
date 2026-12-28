@@ -43,14 +43,24 @@ async function connectWebSocket() {
   };
 
   socket.onmessage = async (event) => {
+    let command = null;
     try {
-      const command = JSON.parse(event.data);
+      command = JSON.parse(event.data);
       const response = await handleCommand(command);
-      if (socket && socket.readyState === WebSocket.OPEN) {
+      if (socket && socket.readyState === WebSocket.OPEN && command?.request_id) {
         socket.send(JSON.stringify({ request_id: command.request_id, ...response }));
       }
     } catch (err) {
       console.error("Failed to process command:", err);
+      if (socket && socket.readyState === WebSocket.OPEN && command?.request_id) {
+        socket.send(
+          JSON.stringify({
+            request_id: command.request_id,
+            success: false,
+            error: err?.message || String(err),
+          })
+        );
+      }
     }
   };
 
@@ -438,13 +448,19 @@ async function handleCommand(command) {
       if (!rectRes?.success) {
         return rectRes || { success: false, error: "Element not found." };
       }
+      if (rectRes.disabled) {
+        return { success: false, error: "Target button/element is disabled." };
+      }
       let clickMethod = "debugger";
       try {
         await chrome.windows.update(targetTab.windowId, { focused: true });
         await trustedClick(targetTab.id, rectRes.x, rectRes.y);
       } catch (err) {
         clickMethod = `dom_fallback:${err?.message || err}`;
-        await sendToContentScript(targetTab.id, { action, params });
+        const domClick = await sendToContentScript(targetTab.id, { action, params });
+        if (!domClick?.success) {
+          return domClick || { success: false, error: `Click failed (${clickMethod}).` };
+        }
       }
       await new Promise((r) => setTimeout(r, 250));
       const screenshot = await captureActivePreview(targetTab.windowId);
@@ -477,35 +493,71 @@ async function handleCommand(command) {
       const isRecipient =
         (rectRes.role === "combobox" || rectRes.ariaLabel.includes("to")) &&
         text.includes("@");
-      try {
-        await chrome.windows.update(targetTab.windowId, { focused: true });
-        await trustedType(
-          targetTab.id,
-          rectRes.x,
-          rectRes.y,
-          text,
-          params.clear !== false,
-          isRecipient
-        );
-        await new Promise((r) => setTimeout(r, 150));
-        const screenshot = await captureActivePreview(targetTab.windowId);
-        return {
-          success: true,
-          active_tab_id: targetTab.id,
-          url: targetTab.url,
-          title: targetTab.title,
-          screenshot,
-          debug: { x: rectRes.x, y: rectRes.y, isMonaco: rectRes.isMonaco, hasScreenshot: Boolean(screenshot) },
-        };
-      } catch (err) {
-        // Only fall back to DOM typing for standard non-Monaco inputs
-        if (rectRes.isMonaco) {
-          return {
-            success: false,
-            error: `Debugger typing failed on code editor: ${err?.message || err}`,
-          };
+
+      // For Monaco Editor: try MAIN-world Monaco API first, then debugger trustedType
+      let monacoHandled = false;
+      if (rectRes.isMonaco) {
+        const monacoRes = await trySetMonacoCode(targetTab.id, text);
+        monacoHandled = Boolean(monacoRes?.handled);
+      }
+
+      if (!monacoHandled) {
+        try {
+          await chrome.windows.update(targetTab.windowId, { focused: true });
+          await trustedType(
+            targetTab.id,
+            rectRes.x,
+            rectRes.y,
+            text,
+            params.clear !== false,
+            isRecipient
+          );
+        } catch (err) {
+          if (rectRes.isMonaco) {
+            return {
+              success: false,
+              error: `Debugger typing failed on Monaco editor: ${err?.message || err}`,
+            };
+          }
+          const domType = await sendToContentScript(targetTab.id, { action, params });
+          if (!domType?.success) {
+            return domType || { success: false, error: "DOM typing fallback failed." };
+          }
         }
       }
+
+      await new Promise((r) => setTimeout(r, 180));
+
+      // Verify that text was actually inserted into the editor/input
+      const verifyRes = await sendToContentScript(targetTab.id, {
+        action: "verify_editor_text",
+        params: {
+          selector: params.selector,
+          expected: text,
+        },
+      });
+      if (verifyRes && verifyRes.verified === false) {
+        return {
+          success: false,
+          error: verifyRes.error || "Text insertion verification failed.",
+        };
+      }
+
+      const screenshot = await captureActivePreview(targetTab.windowId);
+      return {
+        success: true,
+        active_tab_id: targetTab.id,
+        url: targetTab.url,
+        title: targetTab.title,
+        screenshot,
+        debug: {
+          x: rectRes.x,
+          y: rectRes.y,
+          isMonaco: rectRes.isMonaco,
+          monacoHandled,
+          hasScreenshot: Boolean(screenshot),
+        },
+      };
     }
 
     // Fallback DOM-level actions handled by content.js
@@ -572,4 +624,6 @@ async function tryAutoConnect() {
 
 chrome.runtime.onStartup.addListener(tryAutoConnect);
 chrome.runtime.onInstalled.addListener(tryAutoConnect);
+chrome.tabs.onRemoved.addListener(() => pushTabsSnapshot());
+chrome.tabs.onActivated.addListener(() => pushTabsSnapshot());
 tryAutoConnect();

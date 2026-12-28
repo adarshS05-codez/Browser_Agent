@@ -19,8 +19,8 @@ class WebSocketManager:
         self._ui_connections: Dict[int, List[WebSocket]] = {}
         # Extension socket: user_id -> single active WebSocket connection
         self._extension_connections: Dict[int, WebSocket] = {}
-        # Pending request-response futures for extension commands: request_id -> Future
-        self._pending_requests: Dict[str, asyncio.Future] = {}
+        # Pending request-response futures for extension commands: request_id -> (user_id, Future)
+        self._pending_requests: Dict[str, tuple[int, asyncio.Future]] = {}
 
     async def connect_ui(self, user_id: int, websocket: WebSocket) -> None:
         """Accept and register a frontend UI WebSocket connection."""
@@ -48,8 +48,14 @@ class WebSocketManager:
         )
 
     async def disconnect_extension(self, user_id: int) -> None:
-        """Remove a Chrome Extension connection and notify UI."""
+        """Remove a Chrome Extension connection, fail pending commands, and notify UI."""
         self._extension_connections.pop(user_id, None)
+        # Fail any in-flight commands for this user immediately instead of waiting for timeout
+        for req_id, (req_user_id, future) in list(self._pending_requests.items()):
+            if req_user_id == user_id and not future.done():
+                future.set_exception(ConnectionError("Chrome Extension disconnected."))
+                self._pending_requests.pop(req_id, None)
+
         logger.info("Chrome Extension disconnected for user_id=%s", user_id)
         await self.send_to_ui(
             user_id,
@@ -91,7 +97,7 @@ class WebSocketManager:
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        self._pending_requests[request_id] = future
+        self._pending_requests[request_id] = (user_id, future)
 
         envelope = {"request_id": request_id, **command}
         try:
@@ -99,7 +105,7 @@ class WebSocketManager:
             return await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError as exc:
             raise TimeoutError(
-                f"Extension command '{command.get('action')}' timed out after {timeout}s."
+                f"Extension command '{command.get('action')}' (request_id={request_id}) timed out after {timeout}s."
             ) from exc
         finally:
             self._pending_requests.pop(request_id, None)
@@ -108,10 +114,12 @@ class WebSocketManager:
         self, request_id: str, result: Dict[str, Any]
     ) -> bool:
         """Resolve a pending extension command future when a response arrives."""
-        future = self._pending_requests.get(request_id)
-        if future and not future.done():
-            future.set_result(result)
-            return True
+        entry = self._pending_requests.get(request_id)
+        if entry:
+            _user_id, future = entry
+            if not future.done():
+                future.set_result(result)
+                return True
         return False
 
     def get_pending_request_ids(self) -> List[str]:

@@ -10,9 +10,11 @@ export function useAgent() {
   const { activeTabId } = useBrowser();
   const {
     addMessage,
-    resetCurrentRun,
+    beginPendingRun,
+    attachTask,
     pendingApproval,
     setPendingApproval,
+    setCurrentTask,
   } = useTask();
   const [sending, setSending] = useState(false);
 
@@ -21,6 +23,7 @@ export function useAgent() {
     if (!trimmed) return;
 
     addMessage("user", trimmed);
+    beginPendingRun();
     setSending(true);
     try {
       const task = await createTaskApi({
@@ -28,8 +31,9 @@ export function useAgent() {
         input_mode: inputMode,
         target_tab_id: activeTabId,
       });
-      resetCurrentRun(task);
+      attachTask(task);
     } catch (err) {
+      setCurrentTask({ id: null, status: "failed" });
       addMessage(
         "agent",
         err.response?.data?.detail || "Could not start the task."

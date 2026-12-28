@@ -19,6 +19,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case "get_element_rect":
         sendResponse(actions.getElementRect(params));
         break;
+      case "verify_editor_text":
+        sendResponse(actions.verifyEditorText(params));
+        break;
       case "click":
         sendResponse(actions.clickElement(params));
         break;

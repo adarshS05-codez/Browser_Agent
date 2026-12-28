@@ -14,6 +14,7 @@ export function useTaskSocket(onAgentReply) {
   const { setExtensionConnected, setTabs, setActiveTabId, setPreview } =
     useBrowser();
   const {
+    activeTaskIdRef,
     setCurrentTask,
     setPlanSteps,
     setStepLogs,
@@ -46,6 +47,19 @@ export function useTaskSocket(onAgentReply) {
       socket.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data);
+
+          // Ignore stale task events belonging to an older task_id
+          if (
+            data.task_id &&
+            activeTaskIdRef.current &&
+            data.task_id !== activeTaskIdRef.current
+          ) {
+            return;
+          }
+          if (data.task_id && !activeTaskIdRef.current) {
+            activeTaskIdRef.current = data.task_id;
+          }
+
           switch (data.type) {
             case "extension_status":
               setExtensionConnected(Boolean(data.connected));

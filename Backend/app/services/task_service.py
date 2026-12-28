@@ -38,6 +38,14 @@ class TaskService:
         await db.refresh(task)
         await db.commit()
 
+        logger.info(
+            "Created task_id=%s for user_id=%s mode=%s target_tab_id=%s",
+            task.id,
+            user_id,
+            task.input_mode,
+            payload.target_tab_id,
+        )
+
         # Run the LangGraph pipeline in the background so the HTTP POST returns immediately
         asyncio.create_task(
             self._run_task_pipeline(
@@ -95,7 +103,7 @@ class TaskService:
             final_response = final_state.get("final_response", "Task completed.")
             plan_steps = final_state.get("plan_steps", [])
             action_logs = final_state.get("action_logs", [])
-            error_message = None
+            error_message = final_response if status_val == "failed" else None
         except Exception as exc:
             logger.exception("Task pipeline failed for task_id=%s", task_id)
             status_val = "failed"
