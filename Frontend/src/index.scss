@@ -193,6 +193,14 @@ a {
     }
   }
 
+  &.warning {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+    .dot {
+      background: #f59e0b;
+    }
+  }
+
   &.offline {
     background: rgba(239, 68, 68, 0.16);
     color: #f87171;

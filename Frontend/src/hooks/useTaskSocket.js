@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useAuth } from "../context/AuthContext";
 import { useBrowser } from "../context/BrowserContext";
 import { useTask } from "../context/TaskContext";
@@ -11,8 +11,14 @@ import apiClient from "../services/apiClient";
  */
 export function useTaskSocket(onAgentReply) {
   const { token, isAuthenticated } = useAuth();
-  const { setExtensionConnected, setTabs, setActiveTabId, setPreview } =
-    useBrowser();
+  const {
+    setExtensionConnected,
+    setExtensionVersion,
+    setExtensionOutdated,
+    setTabs,
+    setActiveTabId,
+    setPreview,
+  } = useBrowser();
   const {
     activeTaskIdRef,
     setCurrentTask,
@@ -22,6 +28,12 @@ export function useTaskSocket(onAgentReply) {
     addMessage,
   } = useTask();
 
+  // Keep latest reply handler in a ref so voice toggles never hit a stale closure
+  const onAgentReplyRef = useRef(onAgentReply);
+  useEffect(() => {
+    onAgentReplyRef.current = onAgentReply;
+  }, [onAgentReply]);
+
   useEffect(() => {
     if (!isAuthenticated || !token) return;
 
@@ -30,6 +42,8 @@ export function useTaskSocket(onAgentReply) {
       .get("/api/browser/status")
       .then((res) => {
         setExtensionConnected(res.data.connected);
+        setExtensionVersion(res.data.extension_version || null);
+        setExtensionOutdated(Boolean(res.data.extension_outdated));
         setTabs(res.data.tabs || []);
         setActiveTabId(res.data.active_tab_id || null);
       })
@@ -63,6 +77,8 @@ export function useTaskSocket(onAgentReply) {
           switch (data.type) {
             case "extension_status":
               setExtensionConnected(Boolean(data.connected));
+              setExtensionVersion(data.extension_version || null);
+              setExtensionOutdated(Boolean(data.extension_outdated));
               if (!data.connected) setTabs([]);
               break;
 
@@ -136,7 +152,7 @@ export function useTaskSocket(onAgentReply) {
               setPendingApproval(null);
               if (data.final_response) {
                 addMessage("agent", data.final_response);
-                if (onAgentReply) onAgentReply(data.final_response);
+                if (onAgentReplyRef.current) onAgentReplyRef.current(data.final_response);
               }
               break;
 

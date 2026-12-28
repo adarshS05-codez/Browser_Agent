@@ -115,8 +115,19 @@
 
 .log-item {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
+
+  .log-content {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .log-error {
+    font-size: 11px;
+    color: #fca5a5;
+  }
 
   &.done {
     color: #34d399;

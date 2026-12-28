@@ -4,6 +4,8 @@ const BrowserContext = createContext(null);
 
 export function BrowserProvider({ children }) {
   const [extensionConnected, setExtensionConnected] = useState(false);
+  const [extensionVersion, setExtensionVersion] = useState(null);
+  const [extensionOutdated, setExtensionOutdated] = useState(false);
   const [tabs, setTabs] = useState([]);
   const [activeTabId, setActiveTabId] = useState(null);
   const [preview, setPreview] = useState({
@@ -17,6 +19,10 @@ export function BrowserProvider({ children }) {
       value={{
         extensionConnected,
         setExtensionConnected,
+        extensionVersion,
+        setExtensionVersion,
+        extensionOutdated,
+        setExtensionOutdated,
         tabs,
         setTabs,
         activeTabId,

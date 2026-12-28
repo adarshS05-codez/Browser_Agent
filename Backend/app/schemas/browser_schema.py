@@ -21,6 +21,8 @@ class BrowserStatusResponse(BaseModel):
     connected: bool
     tabs: List[TabInfo] = Field(default_factory=list)
     active_tab_id: Optional[int] = None
+    extension_version: Optional[str] = None
+    extension_outdated: bool = False
 
 
 class BrowserActionRequest(BaseModel):

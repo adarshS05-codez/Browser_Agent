@@ -16,13 +16,15 @@ class ExtensionService:
     """Coordinates commands and tab state with the connected Chrome Extension."""
 
     async def get_status(self, user_id: int) -> Dict[str, Any]:
-        """Return extension connection state and currently known tabs."""
+        """Return extension connection state, version metadata, and known tabs."""
         connected = ws_manager.is_extension_connected(user_id)
         tabs = tab_manager.get_tabs(user_id) if connected else []
         return {
             "connected": connected,
             "tabs": tabs,
             "active_tab_id": tab_manager.get_active_tab_id(user_id) if connected else None,
+            "extension_version": ws_manager.get_extension_version(user_id) if connected else None,
+            "extension_outdated": ws_manager.is_extension_outdated(user_id) if connected else False,
         }
 
     async def refresh_tabs(self, user_id: int) -> List[TabInfo]:

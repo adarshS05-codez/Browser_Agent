@@ -42,7 +42,12 @@ export default function TaskProgress() {
                     {log.status === "done" && <CheckCircle2 size={15} />}
                     {log.status === "running" && <Clock size={15} />}
                     {log.status === "failed" && <XCircle size={15} />}
-                    <span>{log.description || log.action}</span>
+                    <div className="log-content">
+                      <span>{log.description || log.action}</span>
+                      {log.error && (
+                        <small className="log-error">{log.error}</small>
+                      )}
+                    </div>
                   </li>
                 ))}
               </ul>

@@ -19,8 +19,8 @@ async def analyze_page_content(
 ) -> str:
     """Use Groq LLM to answer the user's question from the page DOM snapshot."""
     settings = get_settings()
-    if not settings.GROQ_API_KEY:
-        return "GROQ_API_KEY is missing, so I cannot summarize the page right now."
+    if not settings.GROQ_API_KEY or not settings.GROQ_API_KEY.strip():
+        raise RuntimeError("GROQ_API_KEY is missing. Set a valid GROQ_API_KEY in Backend/.env.")
 
     llm = ChatGroq(
         api_key=settings.GROQ_API_KEY,
@@ -30,14 +30,10 @@ async def analyze_page_content(
     dom_summary = summarize_dom_snapshot(dom_snapshot)
     prompt = f"User Request: {command_text}\n\nPage Snapshot:\n{dom_summary}"
 
-    try:
-        response = await llm.ainvoke(
-            [
-                SystemMessage(content=RESEARCH_AGENT_PROMPT),
-                HumanMessage(content=prompt),
-            ]
-        )
-        return str(response.content).strip()
-    except Exception as exc:
-        logger.error("Research agent failed: %s", exc)
-        return f"I could not analyze the page content due to an error: {exc}"
+    response = await llm.ainvoke(
+        [
+            SystemMessage(content=RESEARCH_AGENT_PROMPT),
+            HumanMessage(content=prompt),
+        ]
+    )
+    return str(response.content).strip()

@@ -37,9 +37,17 @@ async def extension_websocket(
             if request_id and ws_manager.resolve_extension_response(request_id, data):
                 continue
 
-            # Handle unsolicited tab-list updates or live screenshots pushed by extension
+            # Handle unsolicited events pushed by extension
             event_type = data.get("type")
-            if event_type == "tabs_snapshot" and isinstance(data.get("tabs"), list):
+            if event_type == "extension_hello":
+                await ws_manager.set_extension_meta(
+                    user_id=user_id,
+                    version=data.get("version"),
+                    capabilities=data.get("capabilities") or [],
+                )
+            elif event_type == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+            elif event_type == "tabs_snapshot" and isinstance(data.get("tabs"), list):
                 tabs = tab_manager.update_tabs(user_id, data["tabs"])
                 await ws_manager.send_to_ui(
                     user_id,
@@ -52,9 +60,9 @@ async def extension_websocket(
             elif event_type == "browser_preview" and data.get("screenshot"):
                 await ws_manager.send_to_ui(user_id, data)
     except WebSocketDisconnect:
-        tab_manager.clear_user(user_id)
-        await ws_manager.disconnect_extension(user_id)
+        if await ws_manager.disconnect_extension(user_id, websocket=websocket):
+            tab_manager.clear_user(user_id)
     except Exception as exc:
         logger.exception("Extension WebSocket error for user_id=%s: %s", user_id, exc)
-        tab_manager.clear_user(user_id)
-        await ws_manager.disconnect_extension(user_id)
+        if await ws_manager.disconnect_extension(user_id, websocket=websocket):
+            tab_manager.clear_user(user_id)

@@ -3,6 +3,21 @@
  * to the Chrome Extension so the user never has to copy or paste a token.
  */
 
+function syncTokenFromStorage() {
+  try {
+    const token = window.localStorage.getItem("pukku_token");
+    if (token) {
+      chrome.runtime.sendMessage({
+        type: "SET_AUTH",
+        token,
+        wsUrl: "ws://localhost:8000",
+      });
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 window.addEventListener("message", (event) => {
   if (event.source !== window) return;
   const data = event.data;
@@ -18,3 +33,10 @@ window.addEventListener("message", (event) => {
     chrome.runtime.sendMessage({ type: "CLEAR_AUTH" });
   }
 });
+
+// Sync immediately on page load so cold loads never miss the React postMessage
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", syncTokenFromStorage, { once: true });
+} else {
+  syncTokenFromStorage();
+}

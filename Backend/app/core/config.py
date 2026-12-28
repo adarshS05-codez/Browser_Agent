@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     MAX_STEP_RETRIES: int = 2
     ACTION_TIMEOUT_SECONDS: int = 20
     REQUIRE_APPROVAL_FOR_SENSITIVE: bool = False
+    EXPECTED_EXTENSION_VERSION: str = "1.2.0"
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -31,11 +31,18 @@ def route_after_evaluation(state: AgentState) -> str:
     if idx < len(steps):
         return "executor"
 
-    # If the final step was inspect_dom and we haven't exceeded replan budget,
-    # re-enter browser_agent so it can plan clicks/typing with the fresh DOM.
+    # If the final step was inspect_dom right after a Submit click, go straight
+    # to response so it can report the fresh verdict without a redundant replan.
     last_step = steps[idx - 1] if idx > 0 and idx - 1 < len(steps) else {}
-    if last_step.get("action") == "inspect_dom" and state.get("replan_count", 0) < 3:
-        return "browser_agent"
+    submitted_in_plan = any(
+        s.get("action") == "click" and "submit" in str(s.get("description", "")).lower()
+        for s in steps
+    )
+    if last_step.get("action") == "inspect_dom":
+        if submitted_in_plan:
+            return "response"
+        if state.get("replan_count", 0) < 3:
+            return "browser_agent"
     return "response"
 
 

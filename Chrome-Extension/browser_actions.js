@@ -28,6 +28,33 @@ window.PukkuBrowserActions = {
       .trim();
   },
 
+  getLargestVisibleMonaco() {
+    const editors = Array.from(document.querySelectorAll(".monaco-editor")).filter((el) =>
+      this.isVisible(el)
+    );
+    if (!editors.length) return null;
+    return editors.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return rb.width * rb.height - ra.width * ra.height;
+    })[0];
+  },
+
+  readEditorText(el) {
+    if (!el) return "";
+    const monacoRoot = el.classList.contains("monaco-editor")
+      ? el
+      : el.closest(".monaco-editor");
+    if (monacoRoot) {
+      const viewLines = monacoRoot.querySelector(".view-lines");
+      return (viewLines?.innerText || monacoRoot.innerText || "").replace(/\u00a0/g, " ");
+    }
+    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+      return el.value || "";
+    }
+    return el.innerText || el.textContent || "";
+  },
+
   inspectDom() {
     const interactiveSelectors =
       'button, [role="button"], input, textarea, [contenteditable="true"], [role="textbox"], select, a';
@@ -50,9 +77,9 @@ window.PukkuBrowserActions = {
         };
       });
 
-    // Explicitly surface Monaco code editors (e.g. LeetCode) so the planner targets them
-    const monaco = document.querySelector(".monaco-editor");
-    if (monaco && this.isVisible(monaco)) {
+    // Explicitly surface the primary Monaco code editor (e.g. LeetCode)
+    const monaco = this.getLargestVisibleMonaco();
+    if (monaco) {
       elements.unshift({
         tag: "monaco-editor",
         selector: ".monaco-editor",
@@ -74,20 +101,63 @@ window.PukkuBrowserActions = {
     };
   },
 
+  _pickBestCandidate(elements, hint) {
+    if (!elements.length) return null;
+    if (!hint) return elements[0];
+
+    const score = (el) => {
+      const label = this.getElementLabel(el).toLowerCase();
+      const exact = label === hint;
+      const contains = label.includes(hint);
+      if (!contains) return -1;
+
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      const isInteractive =
+        tag === "button" ||
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        tag === "a" ||
+        role === "button" ||
+        role === "textbox" ||
+        role === "combobox" ||
+        el.isContentEditable;
+
+      // Prefer exact interactive elements and smallest DOM containers over outer wrappers
+      const rect = el.getBoundingClientRect();
+      const areaPenalty = Math.min(rect.width * rect.height, 1_000_000) / 1_000_000;
+      return (exact ? 100 : 50) + (isInteractive ? 30 : 0) - areaPenalty * 10 - label.length * 0.01;
+    };
+
+    let best = null;
+    let bestScore = -1;
+    for (const el of elements) {
+      const s = score(el);
+      if (s > bestScore) {
+        bestScore = s;
+        best = el;
+      }
+    }
+    return best;
+  },
+
   findElement(selector, textHint, requireVisible = true) {
     const hint = (textHint || "").trim().toLowerCase();
+
+    // Always pick the largest visible Monaco editor when targeting .monaco-editor
+    if (selector && selector.trim() === ".monaco-editor") {
+      const monaco = this.getLargestVisibleMonaco();
+      if (monaco) return monaco;
+    }
 
     if (selector) {
       try {
         const matches = Array.from(document.querySelectorAll(selector));
         const pool = requireVisible ? matches.filter((el) => this.isVisible(el)) : matches;
         if (hint) {
-          const exact = pool.find((el) => this.getElementLabel(el).toLowerCase() === hint);
-          if (exact) return exact;
-          const partial = pool.find((el) => this.getElementLabel(el).toLowerCase().includes(hint));
-          if (partial) return partial;
-          // If selector matched elements that don't match the requested text hint,
-          // do NOT click the wrong button — fall through to text-hint search.
+          const picked = this._pickBestCandidate(pool, hint);
+          if (picked) return picked;
         } else if (pool.length > 0) {
           return pool[0];
         } else if (matches.length > 0 && !requireVisible) {
@@ -99,21 +169,18 @@ window.PukkuBrowserActions = {
     }
 
     if (hint) {
-      const candidates = Array.from(
+      const primary = Array.from(
         document.querySelectorAll(
-          'button, [role="button"], input, textarea, [contenteditable="true"], [role="textbox"], a, span, div'
+          'button, [role="button"], input, textarea, [contenteditable="true"], [role="textbox"], [role="combobox"], a'
         )
       ).filter((el) => (requireVisible ? this.isVisible(el) : true));
+      const pickedPrimary = this._pickBestCandidate(primary, hint);
+      if (pickedPrimary) return pickedPrimary;
 
-      const exactMatch = candidates.find(
-        (el) => this.getElementLabel(el).toLowerCase() === hint
+      const secondary = Array.from(document.querySelectorAll("span, div")).filter((el) =>
+        requireVisible ? this.isVisible(el) : true
       );
-      if (exactMatch) return exactMatch;
-
-      const partialMatch = candidates.find((el) =>
-        this.getElementLabel(el).toLowerCase().includes(hint)
-      );
-      if (partialMatch) return partialMatch;
+      return this._pickBestCandidate(secondary, hint);
     }
 
     return null;
@@ -154,7 +221,7 @@ window.PukkuBrowserActions = {
   },
 
   getElementRect({ selector, text }) {
-    let hint = text || this._extractHintFromSelector(selector);
+    const hint = text || this._extractHintFromSelector(selector);
     let el = this.findElement(selector, hint);
     if (!el) {
       return { success: false, error: `Element not found (${selector || text}).` };
@@ -164,66 +231,132 @@ window.PukkuBrowserActions = {
       el.classList.contains("inputarea") ||
       Boolean(el.closest(".monaco-editor"));
 
-    // For Monaco, click inside .view-lines so the editor receives reliable focus
+    const beforeText = this.readEditorText(el);
+
+    // For Monaco, click inside .view-lines so the editor receives reliable keyboard focus
+    let clickTarget = el;
     if (isMonaco) {
-      const viewLines =
-        el.querySelector(".view-lines") ||
-        el.closest(".monaco-editor")?.querySelector(".view-lines");
+      const root = el.classList.contains("monaco-editor") ? el : el.closest(".monaco-editor");
+      const viewLines = root?.querySelector(".view-lines");
       if (viewLines && this.isVisible(viewLines)) {
-        el = viewLines;
+        clickTarget = viewLines;
       }
     }
 
-    el.scrollIntoView({ behavior: "instant", block: "center" });
-    this.moveVisualCursor(el);
-    const rect = el.getBoundingClientRect();
+    clickTarget.scrollIntoView({ behavior: "instant", block: "center" });
+    this.moveVisualCursor(clickTarget);
+    const rect = clickTarget.getBoundingClientRect();
+    const clickY = isMonaco
+      ? Math.round(rect.top + Math.min(48, Math.max(12, rect.height / 2)))
+      : Math.round(rect.top + rect.height / 2);
+
     return {
       success: true,
       x: Math.round(rect.left + rect.width / 2),
-      y: Math.round(rect.top + rect.height / 2),
-      tag: el.tagName.toLowerCase(),
+      y: clickY,
+      tag: clickTarget.tagName.toLowerCase(),
+      targetText: this.getElementLabel(el).slice(0, 60),
       isMonaco,
+      beforeText,
       disabled: Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true",
       role: (el.getAttribute("role") || "").toLowerCase(),
       ariaLabel: (el.getAttribute("aria-label") || "").toLowerCase(),
     };
   },
 
-  verifyEditorText({ selector, expected = "" }) {
-    const snippet = expected
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => l.length >= 3);
-    if (!snippet) {
+  verifyEditorText({ selector, expected = "", beforeText = "", isRecipient = false }) {
+    const expectedStr = String(expected || "");
+    if (!expectedStr.trim()) {
       return { success: true, verified: true };
     }
 
     const el = this.findElement(selector, this._extractHintFromSelector(selector));
     if (!el) {
-      return { success: false, verified: false, error: "Target element missing during verification." };
-    }
-
-    let actual = "";
-    if (el.classList.contains("monaco-editor") || el.closest(".monaco-editor")) {
-      const root = el.classList.contains("monaco-editor") ? el : el.closest(".monaco-editor");
-      const viewLines = root?.querySelector(".view-lines");
-      actual = (viewLines?.innerText || root?.innerText || "").replace(/\u00a0/g, " ");
-    } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
-      actual = el.value || "";
-    } else {
-      actual = el.innerText || el.textContent || "";
-    }
-
-    const normActual = actual.replace(/\s+/g, " ").trim();
-    const normSnippet = snippet.replace(/\s+/g, " ").trim();
-    if (!normActual.includes(normSnippet)) {
       return {
         success: false,
         verified: false,
-        error: `Verification failed: expected text '${normSnippet.slice(0, 40)}' not found.`,
+        error: "Target element missing during verification.",
       };
     }
-    return { success: true, verified: true };
+
+    let actual = this.readEditorText(el);
+
+    // Gmail moves typed recipient email addresses into chip elements and clears input.value
+    if (isRecipient && expectedStr.includes("@")) {
+      const row = el.closest("form, tr, [name='to'], div[role='dialog']") || document.body;
+      const chipMatch = row.querySelector(`[data-hovercard-id="${expectedStr.trim()}"], [email="${expectedStr.trim()}"]`);
+      const containerText = `${actual} ${row?.innerText || ""}`.toLowerCase();
+      if (chipMatch || containerText.includes(expectedStr.trim().toLowerCase())) {
+        return { success: true, verified: true, actualLen: containerText.length };
+      }
+      return {
+        success: false,
+        verified: false,
+        error: `Recipient '${expectedStr.trim()}' was not added to the To field.`,
+      };
+    }
+
+    const isMonaco =
+      el.classList.contains("monaco-editor") ||
+      el.classList.contains("inputarea") ||
+      Boolean(el.closest(".monaco-editor"));
+
+    if (isMonaco) {
+      const normActual = actual.replace(/\s+/g, " ").trim();
+      const boilerplate = new Set([
+        "class solution {",
+        "public:",
+        "private:",
+        "using namespace std;",
+        "{",
+        "}",
+        "};",
+      ]);
+
+      const rawLines = expectedStr
+        .split(/\r?\n/)
+        .map((l) => l.replace(/\s+/g, " ").trim())
+        .filter((l) => l.length >= 4 && !boilerplate.has(l.toLowerCase()));
+
+      // Check top-viewport lines (Monaco virtualizes lines far below scrollTop)
+      const candidates = rawLines.slice(0, 6);
+      if (candidates.length === 0) {
+        const changed = normActual !== beforeText.replace(/\s+/g, " ").trim();
+        return changed
+          ? { success: true, verified: true, actualLen: normActual.length }
+          : { success: false, verified: false, error: "Monaco editor content did not change." };
+      }
+
+      const matched = candidates.filter((line) => normActual.includes(line));
+      const required = Math.min(2, candidates.length);
+      if (matched.length < required) {
+        return {
+          success: false,
+          verified: false,
+          error: `Monaco verification failed (${matched.length}/${candidates.length} lines matched; expected e.g. '${candidates[0].slice(0, 40)}').`,
+          actualPreview: normActual.slice(0, 120),
+        };
+      }
+      return {
+        success: true,
+        verified: true,
+        matchedCount: matched.length,
+        checkedCount: candidates.length,
+        actualLen: normActual.length,
+      };
+    }
+
+    // Standard single-line or contenteditable input verification
+    const normActual = actual.replace(/\s+/g, " ").trim().toLowerCase();
+    const normExpected = expectedStr.replace(/\s+/g, " ").trim().toLowerCase().slice(0, 40);
+    if (!normActual.includes(normExpected)) {
+      return {
+        success: false,
+        verified: false,
+        error: `Verification failed: expected text '${normExpected}' not found.`,
+      };
+    }
+    return { success: true, verified: true, actualLen: normActual.length };
   },
 
   clickElement({ selector, text }) {
@@ -264,7 +397,6 @@ window.PukkuBrowserActions = {
       return { success: false, error: `Input element not found (${selector || hint}).` };
     }
 
-    // If a container (like .monaco-editor or .cm-editor) was matched, resolve its inner editable input
     const isMonaco = el.classList.contains("monaco-editor") || Boolean(el.closest(".monaco-editor"));
     const isInputTag = el.tagName === "INPUT" || el.tagName === "TEXTAREA";
     if (!isInputTag && !el.isContentEditable) {
@@ -275,13 +407,12 @@ window.PukkuBrowserActions = {
       el = inner;
     }
 
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.scrollIntoView({ behavior: "instant", block: "center" });
     this.moveVisualCursor(el);
     el.focus();
 
-    // Special handling for Monaco Editor (used by LeetCode, VS Code Web, etc.)
+    // Monaco DOM/paste fallback (actual success is checked by verifyEditorText afterwards)
     if (isMonaco || el.classList.contains("inputarea")) {
-      // Clear existing code in Monaco via Ctrl+A then Backspace
       if (clear) {
         el.dispatchEvent(
           new KeyboardEvent("keydown", {
@@ -296,27 +427,26 @@ window.PukkuBrowserActions = {
         document.execCommand("delete", false, null);
       }
 
-      // 1. Dispatch synthetic paste event (Monaco's paste listener reads clipboardData)
-      let pasted = false;
+      let dispatched = false;
       try {
         const dt = new DataTransfer();
         dt.setData("text/plain", text);
-        const pasteEvt = new ClipboardEvent("paste", {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: dt,
-        });
-        el.dispatchEvent(pasteEvt);
-        pasted = true;
+        el.dispatchEvent(
+          new ClipboardEvent("paste", {
+            bubbles: true,
+            cancelable: true,
+            clipboardData: dt,
+          })
+        );
+        dispatched = true;
       } catch {
-        pasted = false;
+        dispatched = false;
       }
 
-      // 2. Fallback to execCommand insertText if paste was not accepted
-      if (!pasted) {
+      if (!dispatched) {
         document.execCommand("insertText", false, text);
       }
-      return { success: true };
+      return { success: true, method: "dom_paste" };
     }
 
     if (el.isContentEditable) {
@@ -350,7 +480,6 @@ window.PukkuBrowserActions = {
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
 
-      // Confirm Gmail recipient chips when typing an email address
       const role = (el.getAttribute("role") || "").toLowerCase();
       const aria = (el.getAttribute("aria-label") || "").toLowerCase();
       if ((role === "combobox" || aria.includes("to")) && text.includes("@")) {
@@ -363,7 +492,7 @@ window.PukkuBrowserActions = {
       }
     }
 
-    return { success: true };
+    return { success: true, method: "dom_input" };
   },
 
   pressKey({ key = "Enter" }) {

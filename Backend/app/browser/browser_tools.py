@@ -21,6 +21,7 @@ SUPPORTED_ACTIONS: Set[str] = {
     "type",
     "press_key",
     "scroll",
+    "wait",
     "capture_screenshot",
 }
 

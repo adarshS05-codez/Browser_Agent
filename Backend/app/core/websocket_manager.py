@@ -11,6 +11,14 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+REQUIRED_EXTENSION_CAPABILITIES = {
+    "debugger",
+    "verify_editor_text",
+    "monaco_multi_strategy",
+    "debug_telemetry",
+}
+
+
 class WebSocketManager:
     """Tracks per-user UI and Chrome Extension WebSocket connections."""
 
@@ -19,6 +27,8 @@ class WebSocketManager:
         self._ui_connections: Dict[int, List[WebSocket]] = {}
         # Extension socket: user_id -> single active WebSocket connection
         self._extension_connections: Dict[int, WebSocket] = {}
+        # Extension handshake metadata: user_id -> {"version": str, "capabilities": set[str]}
+        self._extension_meta: Dict[int, Dict[str, Any]] = {}
         # Pending request-response futures for extension commands: request_id -> (user_id, Future)
         self._pending_requests: Dict[str, tuple[int, asyncio.Future]] = {}
 
@@ -40,16 +50,82 @@ class WebSocketManager:
     async def connect_extension(self, user_id: int, websocket: WebSocket) -> None:
         """Accept and register a Chrome Extension WebSocket connection."""
         await websocket.accept()
+        previous = self._extension_connections.get(user_id)
         self._extension_connections[user_id] = websocket
+        # Reset metadata until the newly connected socket sends extension_hello
+        self._extension_meta[user_id] = {"version": None, "capabilities": set()}
+        if previous is not None and previous is not websocket:
+            try:
+                await previous.close(code=1000)
+            except Exception:
+                pass
         logger.info("Chrome Extension connected for user_id=%s", user_id)
         await self.send_to_ui(
             user_id,
-            {"type": "extension_status", "connected": True},
+            {
+                "type": "extension_status",
+                "connected": True,
+                "extension_version": None,
+                "extension_outdated": True,
+            },
         )
 
-    async def disconnect_extension(self, user_id: int) -> None:
-        """Remove a Chrome Extension connection, fail pending commands, and notify UI."""
+    async def set_extension_meta(
+        self, user_id: int, version: Optional[str], capabilities: List[str]
+    ) -> None:
+        """Record handshake version and capabilities reported by the extension."""
+        cap_set = {str(c) for c in capabilities}
+        self._extension_meta[user_id] = {
+            "version": str(version) if version else None,
+            "capabilities": cap_set,
+        }
+        outdated = self.is_extension_outdated(user_id)
+        logger.info(
+            "Chrome Extension hello user_id=%s version=%s outdated=%s capabilities=%s",
+            user_id,
+            version,
+            outdated,
+            sorted(cap_set),
+        )
+        await self.send_to_ui(
+            user_id,
+            {
+                "type": "extension_status",
+                "connected": True,
+                "extension_version": version,
+                "extension_outdated": outdated,
+            },
+        )
+
+    def get_extension_version(self, user_id: int) -> Optional[str]:
+        """Return the connected extension's reported version, or None if legacy."""
+        return self._extension_meta.get(user_id, {}).get("version")
+
+    def is_extension_outdated(self, user_id: int) -> bool:
+        """Return True when the connected extension is missing required capabilities."""
+        meta = self._extension_meta.get(user_id)
+        if not meta:
+            return True
+        caps = meta.get("capabilities", set())
+        return not REQUIRED_EXTENSION_CAPABILITIES.issubset(caps)
+
+    async def disconnect_extension(
+        self, user_id: int, websocket: Optional[WebSocket] = None
+    ) -> bool:
+        """Remove a Chrome Extension connection only if it is still the active socket.
+
+        Returns True when the active connection was actually removed (so callers
+        avoid clearing tab state belonging to a newer reconnected socket).
+        """
+        current = self._extension_connections.get(user_id)
+        if websocket is not None and current is not websocket:
+            logger.info(
+                "Ignoring stale Chrome Extension disconnect for user_id=%s", user_id
+            )
+            return False
+
         self._extension_connections.pop(user_id, None)
+        self._extension_meta.pop(user_id, None)
         # Fail any in-flight commands for this user immediately instead of waiting for timeout
         for req_id, (req_user_id, future) in list(self._pending_requests.items()):
             if req_user_id == user_id and not future.done():
@@ -59,8 +135,14 @@ class WebSocketManager:
         logger.info("Chrome Extension disconnected for user_id=%s", user_id)
         await self.send_to_ui(
             user_id,
-            {"type": "extension_status", "connected": False},
+            {
+                "type": "extension_status",
+                "connected": False,
+                "extension_version": None,
+                "extension_outdated": False,
+            },
         )
+        return True
 
     def is_extension_connected(self, user_id: int) -> bool:
         """Return True if the user's Chrome Extension is currently connected."""

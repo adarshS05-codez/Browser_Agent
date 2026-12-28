@@ -58,15 +58,21 @@ async def supervisor_node(state: AgentState) -> Dict[str, Any]:
     route = "browser"
     direct_reply_text = ""
 
-    # Fast-path obvious browser action commands without burning an extra LLM round-trip
+    # Fast-path obvious browser / research commands without burning an extra LLM round-trip
     cmd_lower = command_text.lower()
     action_hints = (
-        "open ", "switch ", "click ", "type ", "write ", "send ", "mail",
-        "gmail", "whatsapp", "youtube", "google", "scroll", "tab", "search ",
+        "open ", "switch ", "click ", "type ", "write ", "send ", "submit",
+        "mail", "gmail", "whatsapp", "youtube", "google", "scroll", "tab", "search ",
     )
-    is_obvious_browser = any(hint in cmd_lower for hint in action_hints)
+    research_hints = ("summarize", "summary", "explain ", "describe ", "what is on", "read this")
+    is_research_only = any(h in cmd_lower for h in research_hints) and not any(
+        h in cmd_lower for h in ("open ", "switch ", "click ", "type ", "write ", "send ", "submit", "scroll")
+    )
+    is_obvious_browser = (not is_research_only) and any(hint in cmd_lower for hint in action_hints)
 
-    if settings.GROQ_API_KEY and not is_obvious_browser:
+    if is_research_only:
+        route = "research"
+    elif settings.GROQ_API_KEY and not is_obvious_browser:
         llm = ChatGroq(
             api_key=settings.GROQ_API_KEY,
             model=settings.GROQ_MODEL,
@@ -125,6 +131,24 @@ async def browser_agent_node(state: AgentState) -> Dict[str, Any]:
             "final_response": (
                 "Your Chrome Extension is not connected. Please open Chrome and "
                 "connect the Pukku extension first."
+            ),
+        }
+
+    if ws_manager.is_extension_outdated(user_id):
+        ext_ver = ws_manager.get_extension_version(user_id) or "legacy"
+        logger.error(
+            "task_id=%s Connected Chrome Extension is outdated (version=%s, expected=%s)",
+            task_id,
+            ext_ver,
+            get_settings().EXPECTED_EXTENSION_VERSION,
+        )
+        return {
+            "plan_steps": [],
+            "status": "failed",
+            "final_response": (
+                f"Outdated Pukku Chrome Extension detected (version: {ext_ver}). "
+                "Open chrome://extensions and click Reload (↻) on Pukku AI Browser Agent, "
+                "then refresh localhost:5173 and retry."
             ),
         }
 
@@ -195,23 +219,66 @@ async def browser_agent_node(state: AgentState) -> Dict[str, Any]:
 async def research_agent_node(state: AgentState) -> Dict[str, Any]:
     """Research Agent node: inspects active tab DOM and answers user's query."""
     user_id = state["user_id"]
+    task_id = state.get("task_id")
+    settings = get_settings()
     dom_snapshot = state.get("dom_snapshot") or {}
 
-    if not dom_snapshot and ws_manager.is_extension_connected(user_id):
+    if not settings.GROQ_API_KEY or not settings.GROQ_API_KEY.strip():
+        return {
+            "plan_steps": [],
+            "status": "failed",
+            "final_response": "GROQ_API_KEY is missing. Set a valid GROQ_API_KEY in Backend/.env.",
+        }
+
+    if not dom_snapshot:
+        if not ws_manager.is_extension_connected(user_id):
+            return {
+                "plan_steps": [],
+                "status": "failed",
+                "final_response": "Chrome Extension is not connected, so I cannot read the active page.",
+            }
         try:
             res = await extension_service.send_command(
                 user_id=user_id,
                 action="inspect_dom",
                 tab_id=state.get("target_tab_id"),
             )
+            if not res.get("success"):
+                return {
+                    "plan_steps": [],
+                    "status": "failed",
+                    "final_response": f"Could not inspect the active tab: {res.get('error', 'unknown error')}",
+                }
             dom_snapshot = res.get("dom") or {}
         except Exception as exc:
-            logger.warning("Research agent could not inspect DOM: %s", exc)
+            logger.warning("task_id=%s Research agent could not inspect DOM: %s", task_id, exc)
+            return {
+                "plan_steps": [],
+                "status": "failed",
+                "final_response": f"Could not inspect the active tab: {exc}",
+            }
 
-    notes = await analyze_page_content(
-        command_text=state["command_text"],
-        dom_snapshot=dom_snapshot,
-    )
+    if not dom_snapshot:
+        return {
+            "plan_steps": [],
+            "status": "failed",
+            "final_response": "The active tab returned an empty DOM snapshot.",
+        }
+
+    try:
+        notes = await analyze_page_content(
+            command_text=state["command_text"],
+            dom_snapshot=dom_snapshot,
+        )
+    except Exception as exc:
+        logger.error("task_id=%s Research agent failed: %s", task_id, exc)
+        return {
+            "dom_snapshot": dom_snapshot,
+            "plan_steps": [],
+            "final_response": f"Could not summarize the page: {exc}",
+            "status": "failed",
+        }
+    logger.info("task_id=%s Research agent completed summary (%d chars)", task_id, len(notes))
     return {
         "dom_snapshot": dom_snapshot,
         "research_notes": notes,
@@ -337,10 +404,31 @@ async def response_node(state: AgentState) -> Dict[str, Any]:
             "status": "failed",
         }
 
-    summary = "Done: " + ", ".join(completed[:4]) + "."
+    # If a LeetCode Submit happened, detect the actual submission verdict from DOM
+    submitted = any(
+        log.get("success") and "submit" in str(log.get("description", "")).lower()
+        for log in logs
+    )
+    dom_text = str((state.get("dom_snapshot") or {}).get("text", ""))
+    verdict_note = ""
+    if submitted and dom_text:
+        for verdict in (
+            "Accepted",
+            "Wrong Answer",
+            "Compile Error",
+            "Compilation Error",
+            "Runtime Error",
+            "Time Limit Exceeded",
+            "Memory Limit Exceeded",
+        ):
+            if verdict.lower() in dom_text.lower():
+                verdict_note = f" Submission result: {verdict}."
+                break
+
+    summary = "Done: " + ", ".join(completed[:4]) + "." + verdict_note
     if len(completed) > 4:
-        summary = f"Done ({len(completed)} steps completed, ending with {completed[-1]})."
-    logger.info("task_id=%s Completed successfully (%d actions)", task_id, len(completed))
+        summary = f"Done ({len(completed)} steps completed, ending with {completed[-1]}).{verdict_note}"
+    logger.info("task_id=%s Completed successfully (%d actions)%s", task_id, len(completed), verdict_note)
     return {
         "final_response": summary,
         "status": "completed",

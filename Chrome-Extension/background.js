@@ -1,12 +1,21 @@
 /**
  * Background service worker for Pukku AI Browser Agent.
  * Maintains an authenticated WebSocket connection to FastAPI and executes
- * browser commands on permitted Chrome tabs.
+ * browser commands on permitted Chrome tabs with post-action verification.
  */
+
+const EXTENSION_VERSION = "1.2.0";
+const EXTENSION_CAPABILITIES = [
+  "debugger",
+  "verify_editor_text",
+  "monaco_multi_strategy",
+  "debug_telemetry",
+];
 
 let socket = null;
 let keepAliveTimer = null;
 let reconnectTimer = null;
+let lastCaptureAt = 0;
 
 async function getConfig() {
   const data = await chrome.storage.local.get(["backendWsUrl", "authToken", "autoConnect"]);
@@ -20,7 +29,7 @@ async function getConfig() {
 async function connectWebSocket() {
   const { backendWsUrl, authToken } = await getConfig();
   if (!authToken) {
-    return { ok: false, error: "Missing auth token. Please save your token in the popup." };
+    return { ok: false, error: "Missing auth token. Please sign in on localhost:5173." };
   }
 
   await chrome.storage.local.set({ autoConnect: true });
@@ -29,31 +38,48 @@ async function connectWebSocket() {
     reconnectTimer = null;
   }
 
-  if (socket && socket.readyState === WebSocket.OPEN) {
+  if (
+    socket &&
+    (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+  ) {
     return { ok: true, status: "already_connected" };
   }
 
   const wsUrl = `${backendWsUrl.replace(/\/$/, "")}/api/extension/ws?token=${encodeURIComponent(authToken)}`;
-  socket = new WebSocket(wsUrl);
+  const activeSocket = new WebSocket(wsUrl);
+  socket = activeSocket;
 
-  socket.onopen = async () => {
-    await chrome.storage.local.set({ connectionStatus: "connected" });
+  activeSocket.onopen = async () => {
+    if (socket !== activeSocket) return;
+    await chrome.storage.local.set({
+      connectionStatus: "connected",
+      extensionVersion: EXTENSION_VERSION,
+    });
+    activeSocket.send(
+      JSON.stringify({
+        type: "extension_hello",
+        version: EXTENSION_VERSION,
+        capabilities: EXTENSION_CAPABILITIES,
+      })
+    );
     await pushTabsSnapshot();
     startKeepAlive();
   };
 
-  socket.onmessage = async (event) => {
+  activeSocket.onmessage = async (event) => {
     let command = null;
     try {
       command = JSON.parse(event.data);
+      if (command?.type === "pong") return;
+
       const response = await handleCommand(command);
-      if (socket && socket.readyState === WebSocket.OPEN && command?.request_id) {
-        socket.send(JSON.stringify({ request_id: command.request_id, ...response }));
+      if (activeSocket.readyState === WebSocket.OPEN && command?.request_id) {
+        activeSocket.send(JSON.stringify({ request_id: command.request_id, ...response }));
       }
     } catch (err) {
       console.error("Failed to process command:", err);
-      if (socket && socket.readyState === WebSocket.OPEN && command?.request_id) {
-        socket.send(
+      if (activeSocket.readyState === WebSocket.OPEN && command?.request_id) {
+        activeSocket.send(
           JSON.stringify({
             request_id: command.request_id,
             success: false,
@@ -64,7 +90,8 @@ async function connectWebSocket() {
     }
   };
 
-  socket.onclose = async () => {
+  activeSocket.onclose = async () => {
+    if (socket !== activeSocket) return;
     stopKeepAlive();
     socket = null;
     await chrome.storage.local.set({ connectionStatus: "disconnected" });
@@ -77,9 +104,11 @@ async function connectWebSocket() {
     }
   };
 
-  socket.onerror = async (err) => {
+  activeSocket.onerror = async (err) => {
     console.error("Extension WebSocket error:", err);
-    await chrome.storage.local.set({ connectionStatus: "error" });
+    if (socket === activeSocket) {
+      await chrome.storage.local.set({ connectionStatus: "error" });
+    }
   };
 
   return { ok: true, status: "connecting" };
@@ -93,8 +122,9 @@ function disconnectWebSocket() {
   }
   chrome.storage.local.set({ autoConnect: false, connectionStatus: "disconnected" });
   if (socket) {
-    socket.close();
+    const oldSocket = socket;
     socket = null;
+    oldSocket.close();
   }
 }
 
@@ -102,7 +132,7 @@ function startKeepAlive() {
   stopKeepAlive();
   keepAliveTimer = setInterval(() => {
     if (socket && socket.readyState === WebSocket.OPEN) {
-      pushTabsSnapshot();
+      socket.send(JSON.stringify({ type: "ping" }));
     }
   }, 20000);
 }
@@ -133,7 +163,35 @@ async function pushTabsSnapshot() {
   socket.send(JSON.stringify({ type: "tabs_snapshot", tabs }));
 }
 
-let lastCaptureAt = 0;
+async function waitForTabComplete(tabId, timeoutMs = 8000) {
+  try {
+    const existing = await chrome.tabs.get(tabId);
+    if (existing.status === "complete") {
+      await new Promise((r) => setTimeout(r, 250));
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      setTimeout(resolve, 250);
+    };
+    const listener = (updatedId, changeInfo) => {
+      if (updatedId === tabId && changeInfo.status === "complete") {
+        done();
+      }
+    };
+    const timer = setTimeout(done, timeoutMs);
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
 
 async function captureActivePreview(windowId) {
   const now = Date.now();
@@ -165,27 +223,31 @@ async function resolveTargetTab(tabId) {
   return activeTab || null;
 }
 
+async function ensureTabFocused(tab) {
+  try {
+    await chrome.windows.update(tab.windowId, { focused: true });
+  } catch {
+    // Ignore window focus error in restricted environments
+  }
+  if (!tab.active) {
+    await chrome.tabs.update(tab.id, { active: true });
+    await new Promise((r) => setTimeout(r, 220));
+  } else {
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return chrome.tabs.get(tab.id);
+}
+
 async function withDebugger(tabId, fn) {
   const target = { tabId };
-  let attachedHere = false;
-  try {
-    await chrome.debugger.attach(target, "1.3");
-    attachedHere = true;
-  } catch (err) {
-    // Already attached is fine; any other error falls back to DOM actions
-    if (!String(err?.message || "").includes("Another debugger")) {
-      throw err;
-    }
-  }
+  await chrome.debugger.attach(target, "1.3");
   try {
     return await fn(target);
   } finally {
-    if (attachedHere) {
-      try {
-        await chrome.debugger.detach(target);
-      } catch {
-        // Ignore detach errors if tab closed
-      }
+    try {
+      await chrome.debugger.detach(target);
+    } catch {
+      // Ignore detach errors if tab closed
     }
   }
 }
@@ -216,7 +278,11 @@ async function trustedClick(tabId, x, y) {
 
 async function trustedType(tabId, x, y, text, clear, pressEnterAfter) {
   return withDebugger(tabId, async (target) => {
-    // Focus target via trusted mouse click
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x,
+      y,
+    });
     await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
       type: "mousePressed",
       x,
@@ -231,15 +297,17 @@ async function trustedType(tabId, x, y, text, clear, pressEnterAfter) {
       button: "left",
       clickCount: 1,
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 150));
 
     if (clear) {
+      // commands: ["selectAll"] is a cross-platform Blink editing command in CDP
       await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
         type: "keyDown",
         modifiers: 2,
         windowsVirtualKeyCode: 65,
         key: "a",
         code: "KeyA",
+        commands: ["selectAll"],
       });
       await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
         type: "keyUp",
@@ -260,36 +328,16 @@ async function trustedType(tabId, x, y, text, clear, pressEnterAfter) {
         key: "Backspace",
         code: "Backspace",
       });
-      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => setTimeout(r, 80));
     }
 
     if (text) {
-      // Split by newlines and send Enter key events so Monaco/editors handle multi-line code cleanly
-      const lines = text.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i]) {
-          await chrome.debugger.sendCommand(target, "Input.insertText", {
-            text: lines[i],
-          });
-        }
-        if (i < lines.length - 1) {
-          await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
-            type: "keyDown",
-            windowsVirtualKeyCode: 13,
-            key: "Enter",
-            code: "Enter",
-          });
-          await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
-            type: "keyUp",
-            windowsVirtualKeyCode: 13,
-            key: "Enter",
-            code: "Enter",
-          });
-        }
-      }
+      // Single-shot Input.insertText avoids Monaco auto-closing braces & double indentation
+      await chrome.debugger.sendCommand(target, "Input.insertText", { text });
     }
 
     if (pressEnterAfter) {
+      await new Promise((r) => setTimeout(r, 180));
       await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
         type: "keyDown",
         windowsVirtualKeyCode: 13,
@@ -306,6 +354,25 @@ async function trustedType(tabId, x, y, text, clear, pressEnterAfter) {
   });
 }
 
+async function trustedPressKey(tabId, key) {
+  const vkMap = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, ArrowDown: 40, ArrowUp: 38 };
+  const vk = vkMap[key] || 0;
+  return withDebugger(tabId, async (target) => {
+    await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+      type: "keyDown",
+      windowsVirtualKeyCode: vk,
+      key,
+      code: key,
+    });
+    await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+      type: "keyUp",
+      windowsVirtualKeyCode: vk,
+      key,
+      code: key,
+    });
+  });
+}
+
 async function trySetMonacoCode(tabId, code) {
   try {
     const results = await chrome.scripting.executeScript({
@@ -313,31 +380,110 @@ async function trySetMonacoCode(tabId, code) {
       world: "MAIN",
       args: [code],
       func: (newCode) => {
-        // 1. Try Monaco Editor API (getEditors first, then getModels)
+        const visibleEditors = Array.from(document.querySelectorAll(".monaco-editor"))
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          })
+          .sort((a, b) => {
+            const ra = a.getBoundingClientRect();
+            const rb = b.getBoundingClientRect();
+            return rb.width * rb.height - ra.width * ra.height;
+          });
+        const targetRoot = visibleEditors[0] || null;
+
+        // 1a. Official global Monaco API (when exposed)
         if (window.monaco && window.monaco.editor) {
           const editors =
             typeof window.monaco.editor.getEditors === "function"
               ? window.monaco.editor.getEditors()
               : [];
-          if (editors.length > 0 && editors[0].getModel()) {
-            editors[0].getModel().setValue(newCode);
-            return { handled: true, success: true };
+          const matched =
+            editors.find((ed) => {
+              try {
+                const dom = ed.getDomNode();
+                return targetRoot && dom && (dom === targetRoot || targetRoot.contains(dom) || dom.contains(targetRoot));
+              } catch {
+                return false;
+              }
+            }) || (editors.length === 1 ? editors[0] : null);
+          if (matched && typeof matched.getModel === "function" && matched.getModel()) {
+            matched.getModel().setValue(newCode);
+            return { handled: true, method: "window.monaco.getEditors" };
           }
-          const models = window.monaco.editor.getModels();
-          if (models && models.length > 0) {
-            models.forEach((m) => m.setValue(newCode));
-            return { handled: true, success: true };
+          const models =
+            typeof window.monaco.editor.getModels === "function"
+              ? window.monaco.editor.getModels()
+              : [];
+          if (models.length === 1 && typeof models[0].setValue === "function") {
+            models[0].setValue(newCode);
+            return { handled: true, method: "window.monaco.getModels" };
           }
         }
-        // 2. Try CodeMirror 6 view if present
+
+        // 1b. React fiber traversal to find a live Monaco editor/model instance
+        const isEditorLike = (obj) =>
+          obj && typeof obj === "object" && typeof obj.getModel === "function" && typeof obj.setValue === "function";
+
+        if (targetRoot) {
+          const fiberKey = Object.keys(targetRoot).find(
+            (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$")
+          );
+          let node = fiberKey ? targetRoot[fiberKey] : null;
+          let onChangeCandidate = null;
+          for (let depth = 0; node && depth < 25; depth++, node = node.return) {
+            if (isEditorLike(node.stateNode)) {
+              node.stateNode.getModel().setValue(newCode);
+              return { handled: true, method: "react_fiber_stateNode" };
+            }
+            const props = node.memoizedProps || node.pendingProps;
+            if (props) {
+              if (isEditorLike(props.editor)) {
+                props.editor.getModel().setValue(newCode);
+                return { handled: true, method: "react_fiber_props_editor" };
+              }
+              if (props.editorRef && isEditorLike(props.editorRef.current)) {
+                props.editorRef.current.getModel().setValue(newCode);
+                return { handled: true, method: "react_fiber_editorRef" };
+              }
+              if (
+                !onChangeCandidate &&
+                typeof props.onChange === "function" &&
+                typeof props.value === "string" &&
+                ("language" in props || "defaultLanguage" in props)
+              ) {
+                onChangeCandidate = props.onChange;
+              }
+            }
+            let hook = node.memoizedState;
+            for (let h = 0; hook && h < 12; h++, hook = hook.next) {
+              const val = hook.memoizedState;
+              if (isEditorLike(val)) {
+                val.getModel().setValue(newCode);
+                return { handled: true, method: "react_hook_editor" };
+              }
+              if (val && typeof val === "object" && isEditorLike(val.current)) {
+                val.current.getModel().setValue(newCode);
+                return { handled: true, method: "react_hook_ref" };
+              }
+            }
+          }
+          if (onChangeCandidate) {
+            onChangeCandidate(newCode);
+            return { handled: true, method: "react_onChange_prop" };
+          }
+        }
+
+        // 1c. CodeMirror 6 view if present
         const cmEl = document.querySelector(".cm-content");
         const cmView = cmEl?.cmView?.view;
         if (cmView) {
           cmView.dispatch({
             changes: { from: 0, to: cmView.state.doc.length, insert: newCode },
           });
-          return { handled: true, success: true };
+          return { handled: true, method: "codemirror6" };
         }
+
         return { handled: false };
       },
     });
@@ -366,40 +512,39 @@ async function handleCommand(command) {
   try {
     if (action === "list_tabs") {
       const tabs = await listPermittedTabs();
-      return { success: true, tabs };
+      return { success: true, tabs, version: EXTENSION_VERSION };
+    }
+
+    if (action === "wait") {
+      const ms = Math.min(Math.max(Number(params.ms) || 1500, 100), 10000);
+      await new Promise((r) => setTimeout(r, ms));
+      return { success: true, waited_ms: ms };
     }
 
     if (action === "open_tab") {
       const url = params.url || "https://www.google.com";
       const created = await chrome.tabs.create({ url, active: params.focus !== false });
-      await new Promise((r) => setTimeout(r, 900));
+      await waitForTabComplete(created.id, 8000);
+      const updated = await chrome.tabs.get(created.id);
       const tabs = await listPermittedTabs();
-      const screenshot = created.active ? await captureActivePreview(created.windowId) : null;
+      const screenshot = updated.active ? await captureActivePreview(updated.windowId) : null;
       return {
         success: true,
-        active_tab_id: created.id,
+        active_tab_id: updated.id,
         tabs,
-        url: created.pendingUrl || created.url || url,
-        title: created.title || "",
+        url: updated.url || url,
+        title: updated.title || "",
         screenshot,
+        debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
       };
     }
 
     if (action === "switch_tab") {
       const targetId = params.tab_id || tabId;
       if (!targetId) return { success: false, error: "No tab_id provided." };
+      const existing = await chrome.tabs.get(targetId);
       const shouldFocus = params.focus !== false;
-      const target = shouldFocus
-        ? await chrome.tabs.update(targetId, { active: true })
-        : await chrome.tabs.get(targetId);
-      if (shouldFocus) {
-        try {
-          await chrome.windows.update(target.windowId, { focused: true });
-        } catch {
-          // Ignore window focus error
-        }
-        await new Promise((r) => setTimeout(r, 300));
-      }
+      const target = shouldFocus ? await ensureTabFocused(existing) : existing;
       const screenshot = target.active ? await captureActivePreview(target.windowId) : null;
       return {
         success: true,
@@ -407,10 +552,11 @@ async function handleCommand(command) {
         url: target.url,
         title: target.title,
         screenshot,
+        debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
       };
     }
 
-    const targetTab = await resolveTargetTab(tabId);
+    let targetTab = await resolveTargetTab(tabId);
     if (!targetTab) {
       return { success: false, error: "No permitted active tab found." };
     }
@@ -419,12 +565,21 @@ async function handleCommand(command) {
       const url = params.url;
       if (!url) return { success: false, error: "Missing url parameter." };
       await chrome.tabs.update(targetTab.id, { url, active: true });
-      await new Promise((r) => setTimeout(r, 1500));
-      const screenshot = await captureActivePreview(targetTab.windowId);
-      return { success: true, active_tab_id: targetTab.id, url, screenshot };
+      await waitForTabComplete(targetTab.id, 8000);
+      const updated = await chrome.tabs.get(targetTab.id);
+      const screenshot = await captureActivePreview(updated.windowId);
+      return {
+        success: true,
+        active_tab_id: updated.id,
+        url: updated.url,
+        title: updated.title,
+        screenshot,
+        debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
+      };
     }
 
     if (action === "capture_screenshot") {
+      targetTab = await ensureTabFocused(targetTab);
       const screenshot = await captureActivePreview(targetTab.windowId);
       return {
         success: Boolean(screenshot),
@@ -432,15 +587,12 @@ async function handleCommand(command) {
         url: targetTab.url,
         title: targetTab.title,
         screenshot,
+        error: screenshot ? undefined : "Failed to capture screenshot.",
       };
     }
 
-    // Trusted browser-level click & type via chrome.debugger (works on Monaco, Gmail, SPAs)
     if (action === "click") {
-      if (!targetTab.active) {
-        await chrome.tabs.update(targetTab.id, { active: true });
-        await new Promise((r) => setTimeout(r, 180));
-      }
+      targetTab = await ensureTabFocused(targetTab);
       const rectRes = await sendToContentScript(targetTab.id, {
         action: "get_element_rect",
         params,
@@ -451,9 +603,11 @@ async function handleCommand(command) {
       if (rectRes.disabled) {
         return { success: false, error: "Target button/element is disabled." };
       }
+      // Allow cursor animation to visibly land before clicking
+      await new Promise((r) => setTimeout(r, 150));
+
       let clickMethod = "debugger";
       try {
-        await chrome.windows.update(targetTab.windowId, { focused: true });
         await trustedClick(targetTab.id, rectRes.x, rectRes.y);
       } catch (err) {
         clickMethod = `dom_fallback:${err?.message || err}`;
@@ -462,7 +616,7 @@ async function handleCommand(command) {
           return domClick || { success: false, error: `Click failed (${clickMethod}).` };
         }
       }
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 300));
       const screenshot = await captureActivePreview(targetTab.windowId);
       return {
         success: true,
@@ -470,15 +624,20 @@ async function handleCommand(command) {
         url: targetTab.url,
         title: targetTab.title,
         screenshot,
-        debug: { x: rectRes.x, y: rectRes.y, clickMethod, hasScreenshot: Boolean(screenshot) },
+        debug: {
+          version: EXTENSION_VERSION,
+          x: rectRes.x,
+          y: rectRes.y,
+          targetTag: rectRes.tag,
+          targetText: rectRes.targetText,
+          clickMethod,
+          hasScreenshot: Boolean(screenshot),
+        },
       };
     }
 
     if (action === "type") {
-      if (!targetTab.active) {
-        await chrome.tabs.update(targetTab.id, { active: true });
-        await new Promise((r) => setTimeout(r, 180));
-      }
+      targetTab = await ensureTabFocused(targetTab);
       const rectRes = await sendToContentScript(targetTab.id, {
         action: "get_element_rect",
         params: {
@@ -489,21 +648,45 @@ async function handleCommand(command) {
       if (!rectRes?.success) {
         return rectRes || { success: false, error: "Input element not found." };
       }
+      await new Promise((r) => setTimeout(r, 120));
+
       const text = params.text || "";
       const isRecipient =
         (rectRes.role === "combobox" || rectRes.ariaLabel.includes("to")) &&
         text.includes("@");
+      const verifyPayload = {
+        selector: params.selector,
+        expected: text,
+        beforeText: rectRes.beforeText || "",
+        isRecipient,
+      };
 
-      // For Monaco Editor: try MAIN-world Monaco API first, then debugger trustedType
-      let monacoHandled = false;
+      const verify = async () => {
+        await new Promise((r) => setTimeout(r, 180));
+        return sendToContentScript(targetTab.id, {
+          action: "verify_editor_text",
+          params: verifyPayload,
+        });
+      };
+
+      let usedMethod = null;
+      let lastError = null;
+      let verifyRes = null;
+
+      // Strategy 1: Monaco / React / CodeMirror API in MAIN world
       if (rectRes.isMonaco) {
         const monacoRes = await trySetMonacoCode(targetTab.id, text);
-        monacoHandled = Boolean(monacoRes?.handled);
+        if (monacoRes?.handled) {
+          usedMethod = monacoRes.method || "monaco_api";
+          verifyRes = await verify();
+        } else if (monacoRes?.error) {
+          lastError = `monaco_api: ${monacoRes.error}`;
+        }
       }
 
-      if (!monacoHandled) {
+      // Strategy 2: Chrome Debugger trusted input (when Strategy 1 didn't handle or didn't verify)
+      if (!verifyRes?.verified) {
         try {
-          await chrome.windows.update(targetTab.windowId, { focused: true });
           await trustedType(
             targetTab.id,
             rectRes.x,
@@ -512,34 +695,44 @@ async function handleCommand(command) {
             params.clear !== false,
             isRecipient
           );
+          usedMethod = "debugger_insertText";
+          verifyRes = await verify();
+          if (!verifyRes?.verified) {
+            lastError = verifyRes?.error || "debugger_insertText did not verify";
+          }
         } catch (err) {
-          if (rectRes.isMonaco) {
-            return {
-              success: false,
-              error: `Debugger typing failed on Monaco editor: ${err?.message || err}`,
-            };
-          }
-          const domType = await sendToContentScript(targetTab.id, { action, params });
-          if (!domType?.success) {
-            return domType || { success: false, error: "DOM typing fallback failed." };
-          }
+          lastError = `debugger: ${err?.message || err}`;
         }
       }
 
-      await new Promise((r) => setTimeout(r, 180));
+      // Strategy 3: DOM / ClipboardEvent("paste") fallback (works even if DevTools is open)
+      if (!verifyRes?.verified) {
+        const domType = await sendToContentScript(targetTab.id, { action, params });
+        if (domType?.success) {
+          usedMethod = domType.method || "dom_fallback";
+          verifyRes = await verify();
+          if (!verifyRes?.verified) {
+            lastError = verifyRes?.error || lastError;
+          }
+        } else {
+          lastError = `${lastError || ""}; dom: ${domType?.error || "failed"}`;
+        }
+      }
 
-      // Verify that text was actually inserted into the editor/input
-      const verifyRes = await sendToContentScript(targetTab.id, {
-        action: "verify_editor_text",
-        params: {
-          selector: params.selector,
-          expected: text,
-        },
-      });
-      if (verifyRes && verifyRes.verified === false) {
+      if (!verifyRes?.verified) {
+        const hint =
+          lastError && String(lastError).includes("Another debugger")
+            ? " Close DevTools on the target tab and retry."
+            : "";
         return {
           success: false,
-          error: verifyRes.error || "Text insertion verification failed.",
+          error: (verifyRes?.error || lastError || "Text insertion verification failed.") + hint,
+          debug: {
+            version: EXTENSION_VERSION,
+            isMonaco: rectRes.isMonaco,
+            usedMethod,
+            lastError,
+          },
         };
       }
 
@@ -551,23 +744,48 @@ async function handleCommand(command) {
         title: targetTab.title,
         screenshot,
         debug: {
+          version: EXTENSION_VERSION,
           x: rectRes.x,
           y: rectRes.y,
           isMonaco: rectRes.isMonaco,
-          monacoHandled,
+          usedMethod,
+          verified: true,
+          matchedCount: verifyRes.matchedCount,
+          actualLen: verifyRes.actualLen,
           hasScreenshot: Boolean(screenshot),
         },
       };
     }
 
-    // Fallback DOM-level actions handled by content.js
+    if (action === "press_key") {
+      targetTab = await ensureTabFocused(targetTab);
+      let method = "debugger";
+      try {
+        await trustedPressKey(targetTab.id, params.key || "Enter");
+      } catch (err) {
+        method = `dom_fallback:${err?.message || err}`;
+        const domKey = await sendToContentScript(targetTab.id, { action, params });
+        if (!domKey?.success) {
+          return domKey || { success: false, error: "press_key failed." };
+        }
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      const screenshot = await captureActivePreview(targetTab.windowId);
+      return {
+        success: true,
+        active_tab_id: targetTab.id,
+        url: targetTab.url,
+        title: targetTab.title,
+        screenshot,
+        debug: { version: EXTENSION_VERSION, method, hasScreenshot: Boolean(screenshot) },
+      };
+    }
+
+    // Content-script actions: inspect_dom, scroll
     const contentResult = await sendToContentScript(targetTab.id, {
       action,
       params,
     });
-    if (action === "click" || action === "press_key") {
-      await new Promise((r) => setTimeout(r, 200));
-    }
     const screenshot = targetTab.active ? await captureActivePreview(targetTab.windowId) : null;
     return {
       ...contentResult,
@@ -575,9 +793,14 @@ async function handleCommand(command) {
       url: targetTab.url,
       title: targetTab.title,
       screenshot,
+      debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
     };
   } catch (err) {
-    return { success: false, error: err?.message || String(err) };
+    return {
+      success: false,
+      error: err?.message || String(err),
+      debug: { version: EXTENSION_VERSION },
+    };
   }
 }
 
