@@ -1,9 +1,15 @@
 import React, { useEffect, useState } from "react";
+import { Download } from "lucide-react";
+import { useAuth } from "../../../context/AuthContext";
 import { fetchTaskHistoryApi } from "../services/history.api";
 import Loader from "../../../components/common/Loader";
 import ErrorMessage from "../../../components/common/ErrorMessage";
 
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+
 export default function History() {
+  const { token } = useAuth();
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -37,6 +43,20 @@ export default function History() {
               </div>
               {task.final_response && (
                 <p className="muted">{task.final_response}</p>
+              )}
+              {task.generated_file?.download_url && (
+                <a
+                  className="download-pill"
+                  href={`${API_BASE_URL}${task.generated_file.download_url}?token=${encodeURIComponent(token || "")}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  download={task.generated_file.filename}
+                >
+                  <Download size={14} />
+                  <span>
+                    Download {String(task.generated_file.format || "file").toUpperCase()}
+                  </span>
+                </a>
               )}
               <span className="timestamp">
                 {new Date(task.created_at).toLocaleString()} • {task.input_mode}

@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && vite build --config vite.sidepanel.config.js",
+    "build:sidepanel": "vite build --config vite.sidepanel.config.js",
     "preview": "vite preview"
   },
   "dependencies": {

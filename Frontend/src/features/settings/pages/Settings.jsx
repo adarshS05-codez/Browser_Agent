@@ -27,7 +27,7 @@ export default function Settings() {
           </strong>
         </p>
         <p className="muted">
-          Your session syncs automatically with the Pukku Chrome Extension — no
+          Your session syncs automatically with the Pisuke Chrome Extension — no
           manual token setup needed. Just keep the extension enabled in{" "}
           <code>chrome://extensions</code>.
         </p>

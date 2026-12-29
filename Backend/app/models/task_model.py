@@ -28,6 +28,9 @@ class Task(Base):
         JSON, default=list, nullable=False
     )
     final_response: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    generated_file: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSON, nullable=True
+    )
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -16,6 +16,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case "inspect_dom":
         sendResponse(actions.inspectDom());
         break;
+      case "extract_data":
+        sendResponse(actions.extractStructuredData());
+        break;
       case "get_element_rect":
         sendResponse(actions.getElementRect(params));
         break;
@@ -34,6 +37,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case "scroll":
         sendResponse(actions.scrollPage(params));
         break;
+      case "hide_cursor":
+        actions.hideVisualCursor();
+        sendResponse({ success: true });
+        break;
       default:
         sendResponse({ success: false, error: `Unknown content action: ${action}` });
     }
@@ -41,4 +48,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ success: false, error: err?.message || String(err) });
   }
   return false;
+});
+
+// Ensure visual cursor never lingers when user switches tabs or leaves the page
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && window.PukkuBrowserActions) {
+    window.PukkuBrowserActions.hideVisualCursor();
+  }
 });

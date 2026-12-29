@@ -15,6 +15,7 @@ class ApprovalManager:
 
     def __init__(self) -> None:
         self._pending: Dict[str, asyncio.Future] = {}
+        self._task_index: Dict[int, set[str]] = {}
 
     async def request_approval(
         self,
@@ -28,6 +29,7 @@ class ApprovalManager:
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
         self._pending[approval_id] = future
+        self._task_index.setdefault(task_id, set()).add(approval_id)
 
         await ws_manager.send_to_ui(
             user_id,
@@ -55,6 +57,11 @@ class ApprovalManager:
             }
         finally:
             self._pending.pop(approval_id, None)
+            ids = self._task_index.get(task_id)
+            if ids:
+                ids.discard(approval_id)
+                if not ids:
+                    self._task_index.pop(task_id, None)
 
     def resolve_approval(
         self, approval_id: str, approved: bool, note: Optional[str] = None
@@ -65,6 +72,15 @@ class ApprovalManager:
             future.set_result({"approved": approved, "note": note})
             return True
         return False
+
+    def cancel_for_task(self, task_id: int, note: str = "Task stopped by user.") -> int:
+        """Cancel any pending approval prompts belonging to task_id."""
+        approval_ids = list(self._task_index.get(task_id, set()))
+        cancelled = 0
+        for approval_id in approval_ids:
+            if self.resolve_approval(approval_id, approved=False, note=note):
+                cancelled += 1
+        return cancelled
 
 
 approval_manager = ApprovalManager()

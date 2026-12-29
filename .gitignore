@@ -13,6 +13,7 @@ __pycache__/
 *$py.class
 .pytest_cache/
 *.log
+Backend/generated_files/
 
 # Node / Frontend
 Frontend/node_modules/

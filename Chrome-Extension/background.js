@@ -4,12 +4,14 @@
  * browser commands on permitted Chrome tabs with post-action verification.
  */
 
-const EXTENSION_VERSION = "1.2.0";
+const EXTENSION_VERSION = "1.3.0";
 const EXTENSION_CAPABILITIES = [
   "debugger",
   "verify_editor_text",
   "monaco_multi_strategy",
   "debug_telemetry",
+  "side_panel",
+  "extract_data",
 ];
 
 let socket = null;
@@ -223,14 +225,29 @@ async function resolveTargetTab(tabId) {
   return activeTab || null;
 }
 
+async function withTabEditRetry(fn, maxAttempts = 6) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      const isTransientLock = msg.includes("Tabs cannot be edited right now");
+      if (!isTransientLock || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 180 * attempt));
+    }
+  }
+}
+
 async function ensureTabFocused(tab) {
   try {
-    await chrome.windows.update(tab.windowId, { focused: true });
+    await withTabEditRetry(() => chrome.windows.update(tab.windowId, { focused: true }));
   } catch {
     // Ignore window focus error in restricted environments
   }
   if (!tab.active) {
-    await chrome.tabs.update(tab.id, { active: true });
+    await withTabEditRetry(() => chrome.tabs.update(tab.id, { active: true }));
     await new Promise((r) => setTimeout(r, 220));
   } else {
     await new Promise((r) => setTimeout(r, 120));
@@ -523,19 +540,19 @@ async function handleCommand(command) {
 
     if (action === "open_tab") {
       const url = params.url || "https://www.google.com";
-      const created = await chrome.tabs.create({ url, active: params.focus !== false });
+      const created = await withTabEditRetry(() =>
+        chrome.tabs.create({ url, active: params.focus !== false })
+      );
       await waitForTabComplete(created.id, 8000);
       const updated = await chrome.tabs.get(created.id);
       const tabs = await listPermittedTabs();
-      const screenshot = updated.active ? await captureActivePreview(updated.windowId) : null;
       return {
         success: true,
         active_tab_id: updated.id,
         tabs,
         url: updated.url || url,
         title: updated.title || "",
-        screenshot,
-        debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
+        debug: { version: EXTENSION_VERSION },
       };
     }
 
@@ -545,14 +562,12 @@ async function handleCommand(command) {
       const existing = await chrome.tabs.get(targetId);
       const shouldFocus = params.focus !== false;
       const target = shouldFocus ? await ensureTabFocused(existing) : existing;
-      const screenshot = target.active ? await captureActivePreview(target.windowId) : null;
       return {
         success: true,
         active_tab_id: target.id,
         url: target.url,
         title: target.title,
-        screenshot,
-        debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
+        debug: { version: EXTENSION_VERSION },
       };
     }
 
@@ -564,17 +579,17 @@ async function handleCommand(command) {
     if (action === "navigate") {
       const url = params.url;
       if (!url) return { success: false, error: "Missing url parameter." };
-      await chrome.tabs.update(targetTab.id, { url, active: true });
+      await withTabEditRetry(() =>
+        chrome.tabs.update(targetTab.id, { url, active: true })
+      );
       await waitForTabComplete(targetTab.id, 8000);
       const updated = await chrome.tabs.get(targetTab.id);
-      const screenshot = await captureActivePreview(updated.windowId);
       return {
         success: true,
         active_tab_id: updated.id,
         url: updated.url,
         title: updated.title,
-        screenshot,
-        debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
+        debug: { version: EXTENSION_VERSION },
       };
     }
 
@@ -616,14 +631,12 @@ async function handleCommand(command) {
           return domClick || { success: false, error: `Click failed (${clickMethod}).` };
         }
       }
-      await new Promise((r) => setTimeout(r, 300));
-      const screenshot = await captureActivePreview(targetTab.windowId);
+      await new Promise((r) => setTimeout(r, 200));
       return {
         success: true,
         active_tab_id: targetTab.id,
         url: targetTab.url,
         title: targetTab.title,
-        screenshot,
         debug: {
           version: EXTENSION_VERSION,
           x: rectRes.x,
@@ -631,7 +644,6 @@ async function handleCommand(command) {
           targetTag: rectRes.tag,
           targetText: rectRes.targetText,
           clickMethod,
-          hasScreenshot: Boolean(screenshot),
         },
       };
     }
@@ -736,13 +748,11 @@ async function handleCommand(command) {
         };
       }
 
-      const screenshot = await captureActivePreview(targetTab.windowId);
       return {
         success: true,
         active_tab_id: targetTab.id,
         url: targetTab.url,
         title: targetTab.title,
-        screenshot,
         debug: {
           version: EXTENSION_VERSION,
           x: rectRes.x,
@@ -752,7 +762,6 @@ async function handleCommand(command) {
           verified: true,
           matchedCount: verifyRes.matchedCount,
           actualLen: verifyRes.actualLen,
-          hasScreenshot: Boolean(screenshot),
         },
       };
     }
@@ -769,31 +778,30 @@ async function handleCommand(command) {
           return domKey || { success: false, error: "press_key failed." };
         }
       }
-      await new Promise((r) => setTimeout(r, 200));
-      const screenshot = await captureActivePreview(targetTab.windowId);
+      await new Promise((r) => setTimeout(r, 150));
       return {
         success: true,
         active_tab_id: targetTab.id,
         url: targetTab.url,
         title: targetTab.title,
-        screenshot,
-        debug: { version: EXTENSION_VERSION, method, hasScreenshot: Boolean(screenshot) },
+        debug: { version: EXTENSION_VERSION, method },
       };
     }
 
-    // Content-script actions: inspect_dom, scroll
+    // Content-script actions: inspect_dom, extract_data, scroll
+    if (action === "extract_data" && params.focus) {
+      targetTab = await ensureTabFocused(targetTab);
+    }
     const contentResult = await sendToContentScript(targetTab.id, {
       action,
       params,
     });
-    const screenshot = targetTab.active ? await captureActivePreview(targetTab.windowId) : null;
     return {
       ...contentResult,
       active_tab_id: targetTab.id,
       url: targetTab.url,
       title: targetTab.title,
-      screenshot,
-      debug: { version: EXTENSION_VERSION, hasScreenshot: Boolean(screenshot) },
+      debug: { version: EXTENSION_VERSION },
     };
   } catch (err) {
     return {
@@ -846,7 +854,15 @@ async function tryAutoConnect() {
 }
 
 chrome.runtime.onStartup.addListener(tryAutoConnect);
-chrome.runtime.onInstalled.addListener(tryAutoConnect);
+chrome.runtime.onInstalled.addListener(() => {
+  if (chrome.sidePanel?.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
+  tryAutoConnect();
+});
+if (chrome.sidePanel?.setPanelBehavior) {
+  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+}
 chrome.tabs.onRemoved.addListener(() => pushTabsSnapshot());
 chrome.tabs.onActivated.addListener(() => pushTabsSnapshot());
 tryAutoConnect();

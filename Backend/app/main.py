@@ -11,6 +11,7 @@ from app.routes.auth_routes import router as auth_router
 from app.routes.browser_routes import router as browser_router
 from app.routes.extension_routes import router as extension_router
 from app.routes.task_routes import router as task_router
+from app.services.task_service import task_service
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -25,6 +26,9 @@ async def lifespan(_app: FastAPI):
     if settings.DATABASE_URL and "USER:PASSWORD@" not in settings.DATABASE_URL:
         try:
             await init_db()
+            cleaned = await task_service.cleanup_stale_tasks()
+            if cleaned:
+                logger.info("Marked %d interrupted task(s) from prior session as aborted.", cleaned)
         except Exception as exc:
             logger.error("Failed to initialize database on startup: %s", exc)
     else:

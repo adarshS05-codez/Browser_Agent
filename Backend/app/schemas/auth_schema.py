@@ -1,8 +1,9 @@
 """Pydantic schemas for authentication requests and responses."""
 
+import re
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class SignupRequest(BaseModel):
@@ -10,7 +11,17 @@ class SignupRequest(BaseModel):
 
     full_name: str = Field(..., min_length=2, max_length=120)
     email: EmailStr
-    password: str = Field(..., min_length=6, max_length=128)
+    password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def validate_strong_password(cls, value: str) -> str:
+        """Enforce at least 8 characters and at least 1 numeric digit."""
+        if len(value) < 8:
+            raise ValueError("Password must be at least 8 characters long.")
+        if not re.search(r"\d", value):
+            raise ValueError("Password must contain at least one number.")
+        return value
 
 
 class LoginRequest(BaseModel):

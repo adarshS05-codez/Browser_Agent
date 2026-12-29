@@ -3,6 +3,7 @@
 from typing import AsyncGenerator, Dict, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -109,4 +110,8 @@ async def init_db() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Ensure new columns exist on already-created Neon tables
+        await conn.execute(
+            text("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS generated_file JSON")
+        )
     logger.info("Database schema verified successfully.")

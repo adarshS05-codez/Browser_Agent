@@ -44,4 +44,10 @@ def summarize_dom_snapshot(snapshot: Dict[str, Any]) -> str:
         lines.append("Visible Page Excerpt (untrusted content):")
         lines.append(visible_text)
 
+    structured = snapshot.get("structured_items")
+    if isinstance(structured, list) and structured:
+        lines.append("Extracted Structured Rows (untrusted content):")
+        for row in structured[:15]:
+            lines.append(f"  - {str(row)[:250]}")
+
     return "\n".join(lines)

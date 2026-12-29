@@ -95,8 +95,91 @@ window.PukkuBrowserActions = {
       dom: {
         title: document.title,
         url: window.location.href,
-        text: (document.body?.innerText || "").slice(0, 3500),
+        text: (document.body?.innerText || "").slice(0, 4500),
         interactive_elements: elements,
+      },
+    };
+  },
+
+  extractStructuredData() {
+    const base = this.inspectDom();
+    const items = [];
+
+    // 0. Specialized Gmail email thread extractor (tr.zA rows)
+    if (window.location.hostname.includes("mail.google.com")) {
+      const emailRows = Array.from(document.querySelectorAll("tr.zA")).filter((r) =>
+        this.isVisible(r)
+      );
+      for (const row of emailRows.slice(0, 30)) {
+        const senderEl = row.querySelector(".yW span[email], .yW .yP, .yW .zF");
+        const subjectEl = row.querySelector(".bog, .bqe");
+        const snippetEl = row.querySelector(".y2");
+        const dateEl = row.querySelector(".xW span[title], .xW span");
+        const sender = (senderEl?.getAttribute("name") || senderEl?.innerText || "").trim();
+        const email = senderEl?.getAttribute("email") || "";
+        const subject = (subjectEl?.innerText || "").trim();
+        const snippet = (snippetEl?.innerText || "").replace(/^\s*-\s*/, "").trim();
+        const date = (dateEl?.getAttribute("title") || dateEl?.innerText || "").trim();
+        if (sender || subject) {
+          items.push({
+            Sender: email ? `${sender} <${email}>` : sender,
+            Subject: subject.slice(0, 140),
+            Snippet: snippet.slice(0, 180),
+            Date: date,
+          });
+        }
+      }
+    }
+
+    // 1. Extract visible HTML tables
+    const tables = items.length === 0 ? Array.from(document.querySelectorAll("table")).filter((t) =>
+      this.isVisible(t)
+    ) : [];
+    for (const table of tables.slice(0, 3)) {
+      const rows = Array.from(table.querySelectorAll("tr"));
+      if (rows.length < 2) continue;
+      const headerCells = Array.from(rows[0].querySelectorAll("th, td")).map((c) =>
+        (c.innerText || "").trim()
+      );
+      for (const row of rows.slice(1, 25)) {
+        const cells = Array.from(row.querySelectorAll("td, th")).map((c) =>
+          (c.innerText || "").replace(/\s+/g, " ").trim()
+        );
+        if (!cells.some(Boolean)) continue;
+        const record = {};
+        cells.forEach((val, idx) => {
+          const key = headerCells[idx] || `Column_${idx + 1}`;
+          record[key] = val.slice(0, 180);
+        });
+        items.push(record);
+      }
+    }
+
+    // 2. Fallback: extract list/card items (articles, job cards, product cards)
+    if (items.length === 0) {
+      const cards = Array.from(
+        document.querySelectorAll(
+          "article, [data-component-type='s-search-result'], .job-card-container, [role='listitem'], li"
+        )
+      )
+        .filter((el) => this.isVisible(el))
+        .slice(0, 20);
+      for (const card of cards) {
+        const text = (card.innerText || "").replace(/\s+/g, " ").trim();
+        if (text.length < 15 || text.length > 450) continue;
+        const link = card.querySelector("a[href]");
+        items.push({
+          Content: text.slice(0, 240),
+          Link: link ? link.href : "",
+        });
+      }
+    }
+
+    return {
+      success: true,
+      dom: {
+        ...base.dom,
+        structured_items: items,
       },
     };
   },
@@ -194,30 +277,50 @@ window.PukkuBrowserActions = {
       cursor.id = "pukku-ai-cursor";
       Object.assign(cursor.style, {
         position: "fixed",
-        width: "22px",
-        height: "22px",
+        width: "18px",
+        height: "18px",
         borderRadius: "50%",
-        background: "rgba(37, 99, 235, 0.9)",
-        border: "3px solid #ffffff",
-        boxShadow: "0 0 16px rgba(59, 130, 246, 0.95)",
+        background: "rgba(249, 115, 22, 0.9)",
+        border: "2.5px solid #ffffff",
+        boxShadow: "0 0 14px rgba(249, 115, 22, 0.85)",
         pointerEvents: "none",
         zIndex: "2147483647",
         transform: "translate(-50%, -50%)",
-        transition: "left 0.22s ease, top 0.22s ease, transform 0.12s ease",
+        transition: "left 0.2s ease, top 0.2s ease, transform 0.12s ease, opacity 0.25s ease",
         left: "50%",
         top: "50%",
+        opacity: "0",
       });
       document.body.appendChild(cursor);
     }
     const rect = el.getBoundingClientRect();
     const x = Math.max(10, Math.min(window.innerWidth - 10, rect.left + rect.width / 2));
     const y = Math.max(10, Math.min(window.innerHeight - 10, rect.top + rect.height / 2));
+    cursor.style.opacity = "1";
     cursor.style.left = `${x}px`;
     cursor.style.top = `${y}px`;
-    cursor.style.transform = "translate(-50%, -50%) scale(1.4)";
-    setTimeout(() => {
+    cursor.style.transform = "translate(-50%, -50%) scale(1.35)";
+    if (this._cursorPulseTimer) clearTimeout(this._cursorPulseTimer);
+    if (this._cursorHideTimer) clearTimeout(this._cursorHideTimer);
+    this._cursorPulseTimer = setTimeout(() => {
       if (cursor) cursor.style.transform = "translate(-50%, -50%) scale(1)";
-    }, 180);
+    }, 160);
+    // Auto-hide cursor after 1.4s so it never freezes on any tab
+    this._cursorHideTimer = setTimeout(() => {
+      this.hideVisualCursor();
+    }, 1400);
+  },
+
+  hideVisualCursor() {
+    const cursor = document.getElementById("pukku-ai-cursor");
+    if (cursor) {
+      cursor.style.opacity = "0";
+      setTimeout(() => {
+        if (cursor && cursor.style.opacity === "0") {
+          cursor.remove();
+        }
+      }, 260);
+    }
   },
 
   getElementRect({ selector, text }) {

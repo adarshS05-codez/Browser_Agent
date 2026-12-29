@@ -9,7 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Typed application settings backed by .env."""
 
-    APP_NAME: str = "Pukku AI Browser Agent"
+    APP_NAME: str = "Pisuke AI Browser Agent"
     APP_ENV: str = "development"
     DEBUG: bool = True
 
@@ -29,8 +29,8 @@ class Settings(BaseSettings):
     MAX_AGENT_STEPS: int = 12
     MAX_STEP_RETRIES: int = 2
     ACTION_TIMEOUT_SECONDS: int = 20
-    REQUIRE_APPROVAL_FOR_SENSITIVE: bool = False
-    EXPECTED_EXTENSION_VERSION: str = "1.2.0"
+    REQUIRE_APPROVAL_FOR_SENSITIVE: bool = True
+    EXPECTED_EXTENSION_VERSION: str = "1.3.0"
 
     model_config = SettingsConfigDict(
         env_file=".env",

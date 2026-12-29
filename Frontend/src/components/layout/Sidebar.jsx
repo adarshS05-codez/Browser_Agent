@@ -1,13 +1,14 @@
 import React from "react";
 import { NavLink } from "react-router-dom";
 import { Bot, History, LayoutDashboard, Settings } from "lucide-react";
+import PisukeLogo from "../common/PisukeLogo";
 
 export default function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="brand">
-        <Bot size={22} />
-        <span>Pukku AI</span>
+        <PisukeLogo size={26} />
+        <span>Pisuke AI</span>
       </div>
 
       <nav className="nav-links">

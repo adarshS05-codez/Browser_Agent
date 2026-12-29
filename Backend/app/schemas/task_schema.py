@@ -35,6 +35,7 @@ class TaskResponse(BaseModel):
     plan_steps: List[Dict[str, Any]]
     action_logs: List[Dict[str, Any]]
     final_response: Optional[str] = None
+    generated_file: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -45,3 +46,22 @@ class VoiceTranscribeResponse(BaseModel):
 
     text: str
     provider: str = "groq-whisper"
+
+
+class QuickAskRequest(BaseModel):
+    """Lightweight info/suggestion query independent of active browser tasks."""
+
+    query: str = Field(..., min_length=1, max_length=1000)
+
+
+class QuickAskResponse(BaseModel):
+    """Instant answer and follow-up suggestions from Pisuke."""
+
+    answer: str
+    suggestions: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class TaskModifyRequest(BaseModel):
+    """Mid-task instruction modification payload."""
+
+    instruction: str = Field(..., min_length=1, max_length=1500)

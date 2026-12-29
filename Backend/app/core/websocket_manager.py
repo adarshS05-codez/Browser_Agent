@@ -16,6 +16,8 @@ REQUIRED_EXTENSION_CAPABILITIES = {
     "verify_editor_text",
     "monaco_multi_strategy",
     "debug_telemetry",
+    "side_panel",
+    "extract_data",
 }
 
 

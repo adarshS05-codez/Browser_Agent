@@ -1,4 +1,4 @@
-"""Executes planned browser steps with safety approval gates and UI streaming."""
+"""Executes planned browser steps with safety approval gates, pause/stop checks, and UI streaming."""
 
 from typing import Any, Dict
 
@@ -7,6 +7,7 @@ from app.core.config import get_settings
 from app.core.websocket_manager import ws_manager
 from app.executor.action_dispatcher import dispatch_browser_action
 from app.executor.approval_manager import approval_manager
+from app.services.task_control import active_task_controller
 
 
 async def execute_step(
@@ -14,7 +15,15 @@ async def execute_step(
     task_id: int,
     step: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Execute one step, pausing for user approval only when configured."""
+    """Execute one step, honoring pause/stop signals and user approval gates."""
+    await active_task_controller.wait_if_paused(task_id)
+    if active_task_controller.is_stopped(task_id):
+        return {
+            "success": False,
+            "rejected_by_user": True,
+            "error": "Task stopped by user.",
+        }
+
     settings = get_settings()
     await ws_manager.send_to_ui(
         user_id,
@@ -32,11 +41,28 @@ async def execute_step(
             step=step,
         )
         if not decision.get("approved"):
+            err_msg = decision.get("note") or "Action rejected by user."
+            await ws_manager.send_to_ui(
+                user_id,
+                {
+                    "type": "step_finished",
+                    "task_id": task_id,
+                    "step": step,
+                    "result": {"success": False, "error": err_msg},
+                },
+            )
             return {
                 "success": False,
                 "rejected_by_user": True,
-                "error": decision.get("note") or "Action rejected by user.",
+                "error": err_msg,
             }
+
+    if active_task_controller.is_stopped(task_id):
+        return {
+            "success": False,
+            "rejected_by_user": True,
+            "error": "Task stopped by user.",
+        }
 
     result = await dispatch_browser_action(user_id=user_id, step=step)
 
